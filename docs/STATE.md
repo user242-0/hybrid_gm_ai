@@ -81,6 +81,14 @@ current_target と narrative_targetの違い：
 
 ## 2. いまの状態（3行で）
 
+### Session62-B-1b — 警察署での証人Aとの会話（2026-11-30）
+
+- `feature/session62-dialogue`、基点 `5c8cfef`。実装・自動テスト済み。GUIの手動確認後にコミット・プッシュする段階。
+- 刑事のActorModeをWITNESSまたはPURSUEにし、`camera_skew_noticed` をInject。HUDで「聞き込みを始める」→「聞き込み先を一件選ぶ」。刑事が「警察署_控室」にいるとGUIの「証人に話しかける」から開始できる。自由入力・話題別スタブ・`/end`による終了に対応。
+- 1bの会話消費は0分。会話中も愉快犯の既存tickを維持し、wait/observeだけを発言間の残予算内で確定する。HUD Autoや切替など、参加者に干渉する行動は保留または拒否する。
+- `director_world.dialogue_history` が全発言を保持する。Saveは確定済みの一往復単位、Loadは履歴を再表示して通常入力へ戻る。証人Aの送信履歴に関する発言は `witness_a_email_time`。62-B-3では聞き手・発言IDを出典として参照できる。証言によるMemory・Beliefの投影は後続工程。
+- ソケット・名前解決を遮断した全件テストは918 passed（失敗・スキップ0）。実TkのEntryとplayer_loopで5往復・通常Action復帰・Save/Loadを確認。実API通信なし。設定とAGENTS.mdの既存差分を保持。
+
 ### Session62-B-1a — LLM Guardの安全性整備（2026-11-24）
 
 - `feature/session62-dialogue` の `58df322` から作業。`config.yml` と未追跡 `AGENTS.md` の既存ローカル変更を保持。実効設定はOFF。commit/pushはユーザー確認待ち。

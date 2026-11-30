@@ -84,5 +84,6 @@ def init_game_state(pack_id: str = "cop_trickster"):
         "enemy": antagonist,
         "available_locations": locations.get("available", [current_location]),
         "pack_id": pack_id,
+        "dialogue_npcs": pack.get("dialogue_npcs", {}),
         "emotions_by_actor": emotions_by_actor,
     }

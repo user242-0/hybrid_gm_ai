@@ -39,9 +39,11 @@ def console(monkeypatch, tk_root):
         def start(self):
             self.target()
 
-    monkeypatch.setattr(threading, "Thread", ImmediateThread)
     try:
-        gui.start_gui({"running": True})
+        state = {"running": True}
+        with monkeypatch.context() as startup:
+            startup.setattr(threading, "Thread", ImmediateThread)
+            gui.start_gui(state)
         root.deiconify()
         root.update()
 
@@ -59,6 +61,7 @@ def console(monkeypatch, tk_root):
             root.update()
 
         yield SimpleNamespace(
+            state=state,
             root=root,
             turn=next(w for w in widgets if w.winfo_name() == "turn_text"),
             dialogue=next(w for w in widgets if w.winfo_name() == "dialogue_text"),

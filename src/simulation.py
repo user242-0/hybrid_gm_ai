@@ -59,6 +59,7 @@ from src.quit_helper import handle_quit
 # コンテキスト管理
 from src.game_context import GameContext
 from src.game_command import GameCommand
+from src import dialogue_service
 from src.game_command_service import GameCommandService
 from src.ui.hud_callbacks import HUDCallbacks
 
@@ -398,6 +399,7 @@ def world_tick_cb(gs):
         return
 
 # ---------------- RC Tick コールバック ----------------
+@dialogue_service.serialized
 def rc_tick(rc_char, gs):
     if not rc_char.is_npc:
         return
@@ -413,7 +415,7 @@ def rc_tick(rc_char, gs):
         return
 
     # レバーB: 入力待ち中の時間予算チェック
-    if gs.get("input_pending"):
+    if gs.get("input_pending") and not dialogue_service.active(gs):
         max_minutes = get_rc_max_advance_minutes()
         advanced = gs.get("_rc_minutes_advanced_while_pending", 0)
         if advanced >= max_minutes:
@@ -425,10 +427,19 @@ def rc_tick(rc_char, gs):
 
     # 現時点で実行可能な choice 一覧を取得
     choices = get_available_choices(rc_char, gs)
+    if dialogue_service.active(gs):
+        choices = [c for c in choices if c.action_key in dialogue_service.BACKGROUND_ACTIONS
+                   and dialogue_service.background_allowed(gs, rc_char.name, c.action_key, (),
+                                                           "RC_AI", get_action_spec(c.action_key).time_min)]
+        if not choices:
+            ctx.scheduler.register(rc_tick, interval, rc_char, gs)
+            return
 
     # AI に選択させる
     choice = select_action(rc_char, gs, choices)
     if not choice:
+        if dialogue_service.active(gs):
+            ctx.scheduler.register(rc_tick, interval, rc_char, gs)
         return
 
     # アクション実行
@@ -496,6 +507,48 @@ def rc_tick(rc_char, gs):
 
 
 # ---------------- Simulation スレッド ----------------
+@dialogue_service.serialized
+def dispatch_console_input(gs, actor, cmd, num_choice_map):
+    """Route the submitted view's input before interpreting any Action number."""
+    if isinstance(cmd, dialogue_service.ConsoleInput):
+        event = cmd
+        if event.scope != gs.get("dialogue_input_scope"):
+            return None
+        if event.session_id is not None:
+            dialogue_service.receive(gs, event)
+            return None
+        cmd = event.text
+        choice = event.choice
+        if cmd.isdecimal() and choice is None:
+            return None
+    else:
+        choice = num_choice_map.get(int(cmd)) if cmd.isdecimal() else None
+
+    handle_quit(cmd, gs)
+    if dialogue_service.active(gs):
+        return None
+    exec_actor = actor
+    selected_choice_args = None
+    if choice is not None:
+        if choice.actor_id:
+            exec_actor = gs["party"].get(choice.actor_id)
+        cmd = choice.action_key
+        selected_choice_args = choice_dispatch_args(choice)
+    if exec_actor is None or exec_actor is not gs["active_char"]:
+        return None
+    parts = cmd.split()
+    if not parts:
+        return None
+    action_id = parts[0]
+    args = selected_choice_args if selected_choice_args is not None else parts[1:]
+    return dispatch_action(
+        action_id,
+        actor_obj=exec_actor,
+        args=args,
+        source="CLI" if USE_CLI else "GUI",
+    )
+
+
 def player_loop(gs):
     # 全キャラをスケジューラに登録
     for ch in gs["party"].values():
@@ -510,7 +563,7 @@ def player_loop(gs):
             maybe_run_auto()
         actor = gs["active_char"]
         dw = gs.get("director_world")
-        if ctx.director is not None and dw is not None:
+        if ctx.director is not None and dw is not None and not dialogue_service.active(gs):
             actor_id = actor.name if actor is not None and hasattr(actor, "name") else None
             get_for_actor = getattr(ctx.director, "get_micro_goal_for_actor", None)
             if callable(get_for_actor):
@@ -530,7 +583,6 @@ def player_loop(gs):
             gs["input_pending"] = True
             raw = input(">> ").strip()
             gs["input_pending"] = False
-            handle_quit(raw, gs)
             cmd = raw
             command_ready = True
 
@@ -538,7 +590,8 @@ def player_loop(gs):
         else:
             gs["input_pending"] = True
             try:
-                num_choice_map = present_choices(actor, gs)
+                if not dialogue_service.active(gs):
+                    num_choice_map = present_choices(actor, gs)
                 cmd = event_q.get(timeout=0.05)
                 command_ready = True
             except Empty:
@@ -549,7 +602,6 @@ def player_loop(gs):
                 continue
             finally:
                 gs["input_pending"] = False
-            handle_quit(cmd, gs)
 
         if not command_ready:
             if ctx.director_hud is not None:
@@ -558,46 +610,7 @@ def player_loop(gs):
             time.sleep(0.01)
             continue
 
-        # 数字入力なら Choice に変換
-        # Choice生成時のactor_idを使用（キャラ切替されても正しいactorで実行）
-        choice_actor = None
-        selected_choice_args = None
-        if cmd.isdigit():
-            idx = int(cmd)
-            if idx in num_choice_map:
-                selected_choice = num_choice_map[idx]
-                # actor_idからactorを復元（スナップショット時のactor）
-                if selected_choice.actor_id:
-                    choice_actor = gs["party"].get(selected_choice.actor_id)
-                # action_key と対象キャラ名を組み合わせて文字列化
-                cmd = selected_choice.action_key
-                selected_choice_args = choice_dispatch_args(selected_choice)
-                if selected_choice.action_key == "switch_character":
-                    # シンプルに Actor 以外の最初のキャラをターゲット
-                    exec_actor = choice_actor or actor
-                    others = [c for c in gs["party"].values() if c is not exec_actor]
-                    cmd += f" {others[0].name}" if others else ""
-
-        # 実行に使うactor（Choice経由ならスナップショット、それ以外は現在のactor）
-        exec_actor = choice_actor or actor
-
-        # プレイヤーが操作する瞬間に必ず手動フラグを立て直す
-        exec_actor.is_npc = False
-        parts = cmd.split()
-        if not parts:
-            if ctx.director_hud is not None:
-                _pump_director_hud()
-            maybe_run_auto()
-            time.sleep(0.01)
-            continue
-        action_id = parts[0]
-        args = selected_choice_args if selected_choice_args is not None else parts[1:]
-        result = dispatch_action(
-            action_id,
-            actor_obj=exec_actor,
-            args=args,
-            source="CLI" if USE_CLI else "GUI",
-        )
+        result = dispatch_console_input(gs, actor, cmd, num_choice_map)
 
         # 旧プレイヤーが CharacterStatus なら AI キューに登録
         if isinstance(result, CharacterStatus):
@@ -610,7 +623,8 @@ def player_loop(gs):
             maybe_run_auto()
 
         # 操作キャラが変わっている可能性があるので再表示
-        present_choices(gs["active_char"], gs)
+        if not dialogue_service.active(gs):
+            present_choices(gs["active_char"], gs)
         if ctx.director_hud is not None:
             _pump_director_hud()
         maybe_run_auto()

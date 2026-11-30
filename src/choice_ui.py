@@ -1,8 +1,10 @@
 # --- choice_ui.py などに置く ---------------------------------------------------
 from src.event_bus import log_q  # GUI 側へ表示を送る Queue
 from src.choice_definitions import get_available_choices
+from src import dialogue_service
 
 
+@dialogue_service.serialized
 def present_choices(actor, game_state):
     """
     現在操作キャラクター actor に対して実行可能な Choice を列挙し、
@@ -13,6 +15,9 @@ def present_choices(actor, game_state):
     dict  {int: Choice}
         キー：入力受付番号 1,2,3...   値：Choice オブジェクト
     """
+    if dialogue_service.active(game_state):
+        return {}
+
     # 1) Choice 列挙
     choices = get_available_choices(actor, game_state)  # 既存 util を想定
     num_choice_map = {}
@@ -36,6 +41,7 @@ def present_choices(actor, game_state):
             {
                 "mode": "turn",
                 "text": f"{i}. {ch.label}",
+                "number": str(i), "choice": ch,
                 "tag": f"rgb:{r},{g},{b}",
             }
         )

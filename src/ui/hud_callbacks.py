@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from src import dialogue_service
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -278,6 +279,7 @@ class HUDCallbacks:
         self._ui_show_micro(display_micro, self.ctx.game_state, actor_id)
         return actor_id, display_micro
 
+    @dialogue_service.serialized
     def refresh_hud(self) -> None:
         """HUD の表示を更新する"""
         ctx = self.ctx
@@ -705,9 +707,12 @@ class HUDCallbacks:
         print(f"[UI] MicroGoal({actor_id or 'Director'}, reroll): {micro_text}")
         self.refresh_hud()
 
+    @dialogue_service.serialized
     def ai_step_once(self) -> None:
         """AI による1ステップ実行"""
         ctx = self.ctx
+        if dialogue_service.active(ctx.game_state):
+            return
         if ctx.director_world is None:
             return
 
@@ -789,9 +794,12 @@ class HUDCallbacks:
         """自動ステップモードを切り替える"""
         self.ctx.set_auto(enabled)
 
+    @dialogue_service.serialized
     def maybe_run_auto(self) -> None:
         """自動ステップを実行（条件を満たす場合）"""
         ctx = self.ctx
+        if dialogue_service.active(ctx.game_state):
+            return
         if ctx.game_state.get("auto_step_pending"):
             if ctx.director_world is None:
                 ctx.game_state["auto_step_pending"] = False
@@ -808,6 +816,7 @@ class HUDCallbacks:
             return
         self.ai_step_once()
 
+    @dialogue_service.serialized
     def on_save(self) -> None:
         """ワールド状態を保存する"""
         if self.ctx.director_world is None:
@@ -817,38 +826,41 @@ class HUDCallbacks:
 
     def on_load(self) -> None:
         """ワールド状態を読み込む"""
-        ctx = self.ctx
-        loaded = self._load_director_world(ctx.director_world)
-        if loaded is None:
-            return
-        ctx.director_world = loaded
-        self._ensure_clock(ctx.director_world)
-        if isinstance(ctx.director_world, dict):
-            ctx.director_world["reload_epoch"] = ctx.director_world.get("reload_epoch", 0) + 1
-        ctx.game_state["director_world"] = ctx.director_world
-        ctx.game_state["world"] = ctx.director_world
-        try:
-            project_pending_rc_memories(ctx.director_world)
-        except Exception as exc:
-            # The loaded world is already authoritative. Catch-up failure must
-            # not reject the load or trigger an implicit save.
-            print(f"[RC Memory] catch-up failed: {exc}")
-        try:
-            project_pending_rc_beliefs(ctx.director_world)
-        except Exception as exc:
-            # Existing Memories remain authoritative input for later retries.
-            # Belief catch-up must not reject the load or trigger a save.
-            print(f"[RC Belief] catch-up failed: {exc}")
-        ctx.bump_hud_cache_rev(reason="world_load")
-        if ctx.director_hud is not None:
-            ctx.director_hud.set_clock(self._director_clock_string(ctx.director_world))
-        ctx.director.clear_micro_goal()
-        self.on_show_micro()
-        self.refresh_hud()
-        reload_epoch = (
-            ctx.director_world.get("reload_epoch") if isinstance(ctx.director_world, dict) else None
-        )
-        print(f"[LOAD] world loaded; reload_epoch={reload_epoch}")
+        with dialogue_service.world_lock:
+            ctx = self.ctx
+            loaded = self._load_director_world(ctx.director_world)
+            if loaded is None:
+                return
+            dialogue_service.end(ctx.game_state, "load")
+            ctx.director_world = loaded
+            self._ensure_clock(ctx.director_world)
+            if isinstance(ctx.director_world, dict):
+                ctx.director_world["reload_epoch"] = ctx.director_world.get("reload_epoch", 0) + 1
+            ctx.game_state["director_world"] = ctx.director_world
+            ctx.game_state["world"] = ctx.director_world
+            dialogue_service.restore_view(ctx.game_state, loaded)
+            try:
+                project_pending_rc_memories(ctx.director_world)
+            except Exception as exc:
+                # The loaded world is already authoritative. Catch-up failure must
+                # not reject the load or trigger an implicit save.
+                print(f"[RC Memory] catch-up failed: {exc}")
+            try:
+                project_pending_rc_beliefs(ctx.director_world)
+            except Exception as exc:
+                # Existing Memories remain authoritative input for later retries.
+                # Belief catch-up must not reject the load or trigger a save.
+                print(f"[RC Belief] catch-up failed: {exc}")
+            ctx.bump_hud_cache_rev(reason="world_load")
+            if ctx.director_hud is not None:
+                ctx.director_hud.set_clock(self._director_clock_string(ctx.director_world))
+            ctx.director.clear_micro_goal()
+            self.on_show_micro()
+            self.refresh_hud()
+            reload_epoch = (
+                ctx.director_world.get("reload_epoch") if isinstance(ctx.director_world, dict) else None
+            )
+            print(f"[LOAD] world loaded; reload_epoch={reload_epoch}")
 
     def _invalidate_rc_advisory_and_refresh(self, reason: str) -> None:
         self._rc_advisory_cache_actor_id = None
@@ -863,10 +875,11 @@ class HUDCallbacks:
             state["hud_cache_rev"] = state.get("hud_cache_rev", 0) + 1
         self.refresh_hud()
 
+    @dialogue_service.serialized
     def on_rc_advisory_execute(self) -> None:
         """Adopt the displayed RC advisory after rebuilding and revalidating it."""
 
-        if self._rc_advisory_execution_in_progress:
+        if self._rc_advisory_execution_in_progress or dialogue_service.active(self.ctx.game_state):
             return
 
         actor_obj = self.ctx.game_state.get("active_char")
@@ -1034,9 +1047,12 @@ class HUDCallbacks:
             source="HUD",
         )
 
+    @dialogue_service.serialized
     def _on_debug_location_change(self, new_location: str) -> None:
         """Debug dropdown で location が変更されたとき"""
         ctx = self.ctx
+        if dialogue_service.active(ctx.game_state):
+            return
         actor_id, _action_mode = self._active_actor_mode()
         sync_actor_view_to_legacy(ctx.director_world, ctx.game_state, actor_id)
         old = ctx.game_state.get("current_location", "")

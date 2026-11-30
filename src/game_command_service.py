@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from src.dialogue_service import serialized
 from src.game_command import (
     ActionOutcome,
     GameCommand,
@@ -58,6 +59,7 @@ class GameCommandService:
             return active_actor_id
         return fallback
 
+    @serialized
     def execute(self, command: GameCommand) -> GameCommandResult:
         """Execute one command and return detached, observable stage results."""
 

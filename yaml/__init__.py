@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 from typing import Any, Iterable
 
@@ -161,11 +162,12 @@ def _scalar_to_str(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, str):
-        if not value:
-            return "''"
-        if any(ch in value for ch in [":", "#", "\n"]) or value.strip() != value:
-            return repr(value)
-        return value
+        # User-authored strings (including "1", "null", quotes and "#") must
+        # round-trip as text through both this reader and standard YAML.
+        quoted = json.dumps(value, ensure_ascii=False)
+        for char in ("#", "\x85", "\u2028", "\u2029"):
+            quoted = quoted.replace(char, f"\\u{ord(char):04x}")
+        return quoted
     return repr(value)
 
 

@@ -1,5 +1,6 @@
 # gui.py -----------------------------------------------------------
 from src.event_bus import event_q, log_q
+from src.dialogue_service import ConsoleInput
 from src.quit_helper import handle_quit
 import tkinter as tk
 from queue import Empty
@@ -140,18 +141,25 @@ def start_gui(gs):
         # 入力欄
         entry = tk.Entry(root, width=80)
         entry.grid(row=1, column=0, sticky="ew", padx=6, pady=6)
+        scope = session_id = None
+        shown_choices = {}
         def on_enter(event=None):
-            cmd = entry.get().strip()
+            raw = entry.get()
+            cmd = raw.strip()
             if not cmd:
                 return
             handle_quit(cmd, gs)
-            event_q.put(cmd)
+            if gs.get("dialogue_npcs") or scope is not None:
+                event_q.put(ConsoleInput(raw if session_id else cmd, scope, session_id,
+                                         shown_choices.get(cmd) if not session_id else None))
+            else:
+                event_q.put(cmd)
             entry.delete(0, tk.END)
         entry.bind("<Return>", on_enter)
 
         # ログ取り込み（mode 指定の辞書だけを扱う “厳格モード”）
         def pump_logs():
-            nonlocal turn_lines, note_lines
+            nonlocal turn_lines, note_lines, scope, session_id
             changed = False
             try:
                 while True:
@@ -159,11 +167,18 @@ def start_gui(gs):
 
                     if isinstance(item, dict):
                         mode = item.get("mode")
-                        if mode == "turn":
+                        if mode == "input_scope":
+                            scope, session_id = item["scope"], item.get("session_id")
+                            shown_choices.clear()
+                            entry.delete(0, tk.END)
+                        elif mode == "turn":
                             if item.get("reset"):
+                                shown_choices.clear()
                                 turn_lines = []
                                 note_lines = []     # 手番が変わったら補足もリセット
                                 changed = True
+                            if "choice" in item:
+                                shown_choices[item["number"]] = item["choice"]
                             text = item.get("text")
                             tag  = item.get("tag")
                             if text is not None:

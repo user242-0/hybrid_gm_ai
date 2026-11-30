@@ -1,5 +1,5 @@
 # quit_helper.py など ---------------------------------------------
-import sys
+from src import dialogue_service
 
 def handle_quit(raw: str, game_state) -> None:
     """
@@ -10,5 +10,7 @@ def handle_quit(raw: str, game_state) -> None:
     """
     if raw.lower() in {"q", "quit", "exit"}:
         print("\n⏹  終了コマンドを受信しました。ゲームを終了します。")
-        game_state["running"] = False
+        with dialogue_service.world_lock:
+            game_state["running"] = False
+            dialogue_service.end(game_state, "quit")
         raise SystemExit

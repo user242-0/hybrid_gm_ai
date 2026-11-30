@@ -1,4 +1,41 @@
+dialogue_npcs:
+  witness_a:
+    name: 証人A
+    role: 現場近くに居合わせた一般市民
+    personality: 協力的だが、事件に関わることには少し不安がある。
+    location: 警察署_控室
+    contact:
+      actor: 刑事
+      operation_type: inquiry
+      phase: target_selected
+      mini_goal: mini_goal_take_first_testimony
+    replies:
+      - keywords: ["メール", "送信", "履歴", "記録を見", "正確な時刻"]
+        text: "上司にメールを送った直後に、大きな物音を聞いたんです。送信履歴には21時12分と記録されています。"
+        testimony_id: witness_a_email_time
+      - keywords: ["カメラ", "犯人", "殺人", "劇場"]
+        text: "そこまでは分かりません。私がお話しできるのは、自分で聞いたことだけです。"
+      - keywords: ["何時", "いつ", "時刻", "時間", "何分"]
+        text: "夜9時ごろだったと思います。直前に上司にメールを送ったので、その履歴なら時刻が分かります。"
+      - keywords: ["物音", "大きな音", "聞こえ", "音"]
+        text: "大きな音が一度しました。ちょうどスマートフォンから顔を上げたところで……何の音かまでは分かりません。"
+      - keywords: ["当日", "その日", "状況", "事件", "何が"]
+        text: "夜、仕事の連絡を済ませて帰ろうとしていたんです。そのとき、近くで大きな物音がしました。"
+      - keywords: ["こんにちは", "こんばんは", "初めまして", "よろしく"]
+        text: "はい、よろしくお願いします。こういう場所は少し緊張しますね。"
+      - keywords: ["緊張", "大丈夫", "天気", "寒", "お茶", "雑談", "ありがとう"]
+        text: "少し落ち着きました。温かいものでも飲みたいですね。"
+    unknown: "すみません、それはちょっと分かりません。あの夜のことで、ほかに聞きたいことはありますか？"
 actions:
+  start_dialogue:
+    label: "証人に話しかける"
+    time_min: 0
+    action_layer: GUI
+    ui_visible: false
+    available_to: ["player"]
+    heart:
+      axis: blue
+      value: 120
   hide_evidence:
     label: "証拠を隠す"
     description: "目立つ痕跡を片づけ、追跡の手掛かりを減らす。"
@@ -928,6 +965,7 @@ affordances:
       trigger_action: examine_scene
       requires_facts:
         - crime_scene_blue_fiber_exists
+    # 捜査上の候補はカメラ側20時12分。差の原因と実際の事件時刻は未確定。
     - id: dr_cam_clock_skew
       creates_discovery: camera_skew_noticed
       trigger_type: action_result

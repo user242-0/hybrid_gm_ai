@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
 from pathlib import Path
 
-from src import action_registry
+from src import action_registry, dialogue_service
 from src.action_definitions import actions as legacy_actions, get_action_spec
 from src.game_command import ActionExecutionResult, ActionOutcome
 from src.operation_runtime import (
@@ -395,6 +395,28 @@ class ActionPipeline:
             )
 
         arg_list = list(args) if args else []
+        reason = None
+        if action_id == dialogue_service.START_ACTION:
+            session_id = dialogue_service.try_start(
+                self.game_state, actor_obj, resolved_actor_id, arg_list, source, time_min_override
+            )
+            if session_id:
+                return ActionExecutionResult(outcome=ActionOutcome(
+                    action_id=action_id, actor_id=resolved_actor_id, source=source,
+                    executed=True, effects_committed=True, value=session_id))
+            reason = "dialogue_contact_unavailable"
+        elif dialogue_service.active(self.game_state):
+            minutes = spec.time_min if time_min_override is None else time_min_override
+            if (actor_obj is not self.game_state.get("party", {}).get(resolved_actor_id)
+                    or minutes != spec.time_min
+                    or not isinstance(minutes, int)
+                    or not dialogue_service.background_allowed(self.game_state, resolved_actor_id,
+                                                              action_id, arg_list, source, minutes)):
+                reason = "dialogue_conflict_or_budget"
+        if reason:
+            return ActionExecutionResult(outcome=ActionOutcome(
+                action_id=action_id, actor_id=resolved_actor_id, source=source,
+                executed=False, effects_committed=False, reason=reason))
         result: Any | None = None
         clock_before = None
         emotion_before = None
@@ -626,8 +648,10 @@ class ActionPipeline:
             dt_value = 0
         if world is not None and dt_value > 0:
             self._advance_time(world, dt_value)
+            if dialogue_service.active(self.game_state):
+                self.game_state["dialogue_rc_minutes"] += dt_value
             # レバーB: RC実行時に入力待ち中なら累積時間を記録
-            if source == "RC_AI" and self.game_state.get("input_pending"):
+            elif source == "RC_AI" and self.game_state.get("input_pending"):
                 prev = self.game_state.get("_rc_minutes_advanced_while_pending", 0)
                 self.game_state["_rc_minutes_advanced_while_pending"] = prev + dt_value
             # プレイヤー実行時は累積をリセット
@@ -824,50 +848,51 @@ class ActionPipeline:
     ) -> Any | ActionExecutionOutcome | None:
         """Legacy full-lifecycle entry point retained for existing callers."""
 
-        execution_result = self.execute_action(
-            action_id,
-            actor_obj=actor_obj,
-            args=args,
-            time_min_override=time_min_override,
-            source=source,
-        )
-        outcome = execution_result.outcome
-        if not outcome.executed or not outcome.effects_committed:
+        with dialogue_service.world_lock:
+            execution_result = self.execute_action(
+                action_id,
+                actor_obj=actor_obj,
+                args=args,
+                time_min_override=time_min_override,
+                source=source,
+            )
+            outcome = execution_result.outcome
+            if not outcome.executed or not outcome.effects_committed:
+                return _action_result(
+                    outcome.action_id,
+                    return_outcome=return_outcome,
+                    executed=False,
+                    reason=outcome.reason,
+                    value=outcome.value,
+                )
+
+            world = self._resolve_world()
+            committed_transitions = []
+            if execution_result.operation_input is not None:
+                committed_transitions = apply_action_outcome(
+                    world,
+                    self.game_state,
+                    execution_result.operation_input,
+                )
+
+            for transition_event in committed_transitions:
+                memory = None
+                try:
+                    memory = project_transition_to_rc_memory(world, transition_event)
+                except Exception as exc:
+                    print(f"[RC Memory] live projection failed: {exc}")
+                if memory is not None:
+                    try:
+                        project_memory_to_rc_belief(world, memory)
+                    except Exception as exc:
+                        print(f"[RC Belief] live projection failed: {exc}")
+
+            self.finalize_post_action(execution_result)
+            self.refresh_presentation(outcome)
             return _action_result(
                 outcome.action_id,
                 return_outcome=return_outcome,
-                executed=False,
+                executed=outcome.executed,
                 reason=outcome.reason,
                 value=outcome.value,
             )
-
-        world = self._resolve_world()
-        committed_transitions = []
-        if execution_result.operation_input is not None:
-            committed_transitions = apply_action_outcome(
-                world,
-                self.game_state,
-                execution_result.operation_input,
-            )
-
-        for transition_event in committed_transitions:
-            memory = None
-            try:
-                memory = project_transition_to_rc_memory(world, transition_event)
-            except Exception as exc:
-                print(f"[RC Memory] live projection failed: {exc}")
-            if memory is not None:
-                try:
-                    project_memory_to_rc_belief(world, memory)
-                except Exception as exc:
-                    print(f"[RC Belief] live projection failed: {exc}")
-
-        self.finalize_post_action(execution_result)
-        self.refresh_presentation(outcome)
-        return _action_result(
-            outcome.action_id,
-            return_outcome=return_outcome,
-            executed=outcome.executed,
-            reason=outcome.reason,
-            value=outcome.value,
-        )

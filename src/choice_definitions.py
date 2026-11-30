@@ -1,4 +1,5 @@
 from src.choice_model import Choice
+from src.dialogue_service import START_ACTION, contact_operation
 from src.location_graph import MOVE_ACTION_ID, list_move_actions
 
 import yaml
@@ -108,11 +109,20 @@ def get_available_choices(actor, game_state):
             )
         )
 
+    spec = specs.get(START_ACTION)
+    if spec:
+        for witness_id in game_state.get("dialogue_npcs", {}):
+            if contact_operation(game_state, actor_id, witness_id):
+                available.append(Choice(spec.label, START_ACTION, "blue", 120,
+                                        actor_id=actor_id, params={"witness_id": witness_id}))
     return available
 
 
 def choice_dispatch_args(choice: Choice) -> list[str]:
     params = getattr(choice, "params", None)
+    if choice.action_key == START_ACTION and isinstance(params, dict):
+        witness_id = params.get("witness_id")
+        return [witness_id] if isinstance(witness_id, str) else []
     if choice.action_key == MOVE_ACTION_ID and isinstance(params, dict):
         destination = params.get("destination")
         if isinstance(destination, str) and destination:
