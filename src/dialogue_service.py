@@ -1,10 +1,12 @@
 """One local conversation. Only dialogue_history belongs to the saved world."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
-from threading import RLock
+from threading import RLock, Thread
 from uuid import uuid4
 
-from src.event_bus import log_q
+from src.event_bus import event_q, log_q
+from src.utility.llm_adapters import stub_reply
+from src.utility.llm_gateway import Result, Turn, game_mode
 from src.operation_reader import get_active_operation
 from src.utility.config_loader import get_rc_max_advance_minutes
 
@@ -32,6 +34,13 @@ class ConsoleInput:
     scope: str | None
     session_id: str | None
     choice: object | None = None
+    submission_id: str = field(default_factory=lambda: uuid4().hex)
+
+
+@dataclass(frozen=True)
+class DialogueCompletion:
+    turn: Turn
+    result: Result
 
 
 def active(state):
@@ -85,6 +94,8 @@ def background_allowed(state, actor_id, action, args, source, minutes):
 
 
 def _input_mode(state, session_id=None):
+    state.pop("dialogue_pending", None)
+    state.pop("dialogue_submissions", None)
     scope = session_id or uuid4().hex
     state["dialogue_input_scope"] = scope
     log_q.put({"mode": "input_scope", "scope": scope, "session_id": session_id})
@@ -156,20 +167,75 @@ def receive(state, event):
     if event.text.strip() == "/end":
         end(state, "player")
         return True
+    seen = state.setdefault("dialogue_submissions", set())
+    if event.submission_id in seen:
+        return False
+    seen.add(event.submission_id)
+    if state.get("dialogue_pending"):
+        log_q.put({"mode": "note", "text": "返答を待っています。/end で終了できます。"})
+        return False
+    state["dialogue_rc_minutes"] = 0
     profile = state["dialogue_npcs"][witness]
-    reply = next((r for r in profile["replies"] if any(word in event.text for word in r["keywords"])),
-                 {"text": profile["unknown"]})
+    reply = stub_reply(profile, event.text)
+    gateway = state.get("offline_dialogue_gateway")
+    if gateway is None:
+        _status(event.scope, game_mode(), False)
+        _commit(state, session, event.text, reply)
+        return True
+    turn = gateway._issue_player_turn(session, event.scope, profile, event.text, event.submission_id)
+    state["dialogue_pending"] = (turn, world, event.text, reply)
+    _status(event.scope, "waiting", True, request_id=turn.request_id)
+
+    def generate():
+        try:
+            result = gateway.run(turn)
+        except Exception:
+            result = Result("stop", "worker_error")
+        event_q.put(DialogueCompletion(turn, result))
+
+    try:
+        Thread(target=generate, daemon=True).start()
+    except RuntimeError:
+        complete(state, DialogueCompletion(turn, Result("stop", "worker_unavailable")))
+    return True
+
+
+def _status(scope, status, mock, reason="", request_id=None):
+    log_q.put(dict(mode="llm_status", scope=scope, request_id=request_id, status=status, mock=mock, reason=reason))
+
+
+@serialized
+def complete(state, event):
+    pending = state.get("dialogue_pending")
+    session = active(state)
+    if not pending or pending[0] is not event.turn or not session:
+        return False
+    turn, world, question, fallback = state.pop("dialogue_pending")
+    if (state.get("running") is False or world is not state["director_world"]
+            or session["session_id"] != turn.session_id or state["dialogue_input_scope"] != turn.scope
+            or (session["actor_id"], session["witness_id"]) != (turn.listener, turn.speaker)):
+        return False
+    if (getattr(state.get("active_char"), "name", None) != turn.actor
+            or world["actor_locations"].get(turn.actor) != session["location"]):
+        end(state, "contact_lost")
+        return False
+    result = event.result
+    _status(turn.scope, result.status, True, result.reason, turn.request_id)
+    _commit(state, session, question, {"text": result.text} if result.status == "success" else fallback)
+    return True
+
+
+def _commit(state, session, text, reply):
+    actor, witness = session["actor_id"], session["witness_id"]
     order = len(session["utterances"]) + 1
-    at = _time(world)
-    question = _utterance(session, actor, witness, event.text, order, at)
+    at = _time(state["director_world"])
+    question = _utterance(session, actor, witness, text, order, at)
     answer = _utterance(session, witness, actor, reply["text"], order + 1, at)
     if "testimony_id" in reply:
         answer["testimony_id"] = reply["testimony_id"]
     session["utterances"].extend((question, answer))
-    state["dialogue_rc_minutes"] = 0
     _display(state, question)
     _display(state, answer)
-    return True
 
 
 def restore_view(state, world):

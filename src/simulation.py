@@ -510,6 +510,9 @@ def rc_tick(rc_char, gs):
 @dialogue_service.serialized
 def dispatch_console_input(gs, actor, cmd, num_choice_map):
     """Route the submitted view's input before interpreting any Action number."""
+    if isinstance(cmd, dialogue_service.DialogueCompletion):
+        dialogue_service.complete(gs, cmd)
+        return None
     if isinstance(cmd, dialogue_service.ConsoleInput):
         event = cmd
         if event.scope != gs.get("dialogue_input_scope"):

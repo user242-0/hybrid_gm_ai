@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "limits_yen": {
+    "request": 50,
+    "launch": 200,
+    "day": 240,
+    "month": 1000,
+    "initial_charge": 1000
+  },
+  "unknown_cost_policy": "block",
+  "matrix": {
+    "Player": {
+      "dialogue": {
+        "enabled": false,
+        "include_actors": [
+          "刑事"
+        ],
+        "include_actions": [
+          "start_dialogue"
+        ]
+      }
+    },
+    "HUD_AUTO": {},
+    "RC_AI": {},
+    "RO": {}
+  },
+  "models": {
+    "dialogue": "gpt-6.2-sol",
+    "memory_belief": "gpt-6.1-terra"
+  },
+  "pricing": {
+    "version": "mock-2026-12",
+    "valid_until": "2026-12-31",
+    "tier": "default",
+    "yen_per_usd": "160",
+    "cost_factor": "1.10",
+    "margin": "1.10",
+    "rates": {
+      "gpt-6.2-sol": {"input": "2", "cached": "0.10", "written": "2.50", "output": "10"},
+      "gpt-6.1-terra": {"input": "1", "cached": "0.05", "written": "1.25", "output": "5"}
+    }
+  },
+  "request": {
+    "max_input": 4096,
+    "max_output": 256,
+    "timeout_seconds": 15,
+    "reasoning": "low"
+  }
+}

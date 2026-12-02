@@ -1,6 +1,7 @@
 # gui.py -----------------------------------------------------------
 from src.event_bus import event_q, log_q
 from src.dialogue_service import ConsoleInput
+from src.utility.llm_gateway import STATUS
 from src.quit_helper import handle_quit
 import tkinter as tk
 from queue import Empty
@@ -30,6 +31,8 @@ def start_gui(gs):
         right_panes.add(scene_view, height=310, minsize=120, stretch="always")
 
         dialogue_view = tk.LabelFrame(right_panes, text="Dialogue View")
+        indicator = tk.Label(dialogue_view, name="llm_status", text="◆ スタブ", fg=STATUS["off"][1])
+        indicator.pack(side="top", anchor="w")
         dialogue_scroll = tk.Scrollbar(dialogue_view, orient=tk.VERTICAL)
         dialogue_scroll.pack(side="right", fill="y")
         dialogue_txt = tk.Text(
@@ -40,6 +43,8 @@ def start_gui(gs):
         dialogue_txt.pack(side="left", fill="both", expand=True)
         dialogue_scroll.config(command=dialogue_txt.yview)
         dialogue_txt.tag_config("speaker", foreground="#fadb14")
+        for status in ("failed", "unknown", "limit", "stop"):
+            dialogue_txt.tag_config(status, foreground=STATUS[status][1])
         right_panes.add(dialogue_view, height=340, minsize=120, stretch="always")
 
         def _append_dialogue(speaker: str, text: str):
@@ -142,13 +147,24 @@ def start_gui(gs):
         entry = tk.Entry(root, width=80)
         entry.grid(row=1, column=0, sticky="ew", padx=6, pady=6)
         scope = session_id = None
+        question_pending = False
+        indicator_request = None
+        waiting_note = ("返答待ちです。/end で終了できます。", None)
         shown_choices = {}
         def on_enter(event=None):
+            nonlocal question_pending
             raw = entry.get()
             cmd = raw.strip()
             if not cmd:
                 return
             handle_quit(cmd, gs)
+            if session_id and cmd != "/end":
+                if question_pending:
+                    if waiting_note not in note_lines:
+                        note_lines.append(waiting_note)
+                        _render()
+                    return
+                question_pending = True
             if gs.get("dialogue_npcs") or scope is not None:
                 event_q.put(ConsoleInput(raw if session_id else cmd, scope, session_id,
                                          shown_choices.get(cmd) if not session_id else None))
@@ -159,7 +175,7 @@ def start_gui(gs):
 
         # ログ取り込み（mode 指定の辞書だけを扱う “厳格モード”）
         def pump_logs():
-            nonlocal turn_lines, note_lines, scope, session_id
+            nonlocal turn_lines, note_lines, scope, session_id, question_pending, indicator_request
             changed = False
             try:
                 while True:
@@ -169,6 +185,8 @@ def start_gui(gs):
                         mode = item.get("mode")
                         if mode == "input_scope":
                             scope, session_id = item["scope"], item.get("session_id")
+                            question_pending, indicator_request = False, None
+                            indicator.config(text="◆ スタブ", fg=STATUS["off"][1])
                             shown_choices.clear()
                             entry.delete(0, tk.END)
                         elif mode == "turn":
@@ -201,6 +219,29 @@ def start_gui(gs):
                             changed = True
                         elif mode == "render":
                             changed = True  # 明示リフレッシュ
+                        elif mode == "llm_status" and item.get("scope") == scope:
+                            status = item.get("status")
+                            if status in STATUS:
+                                request_id = item.get("request_id")
+                                if status == "waiting":
+                                    indicator_request = request_id
+                                elif request_id is not None and request_id != indicator_request:
+                                    continue
+                                else:
+                                    indicator_request = None
+                                question_pending = status == "waiting"
+                                if not question_pending and waiting_note in note_lines:
+                                    note_lines.remove(waiting_note)
+                                    changed = True
+                                label, color = STATUS[status]
+                                prefix = "Mock " if item.get("mock") else ""
+                                indicator.config(text=f"◆ {prefix}{label}", fg=color)
+                                if status in ("failed", "unknown", "limit", "stop"):
+                                    reason = item.get("reason") or label
+                                    dialogue_txt.config(state="normal")
+                                    dialogue_txt.insert(tk.END, f"[{prefix}{label}] {reason}\n", status)
+                                    dialogue_txt.see(tk.END)
+                                    dialogue_txt.config(state="disabled")
                         elif mode == "dialogue":
                             text = item.get("text")
                             if isinstance(text, str):
