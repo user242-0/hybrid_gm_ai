@@ -309,7 +309,8 @@ def test_forced_stub_precedes_config(monkeypatch, setting):
 
 @pytest.mark.parametrize("mode,status", [("off", "off"), ("dialogue_only", "stop"), ("all", "stop"),
                                           ("something", "stop"), (False, "stop")])
-def test_normal_game_never_wires_transport(monkeypatch, mode, status):
+def test_cached_mode_alone_never_wires_transport(monkeypatch, tmp_path, mode, status):
+    monkeypatch.setattr(gateway, "ROOT", tmp_path)
     monkeypatch.delenv("GM_USE_STUB", raising=False)
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.setattr(gateway, "get_cfg", lambda: {"llm": {"mode": mode}})

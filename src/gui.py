@@ -1,6 +1,6 @@
 # gui.py -----------------------------------------------------------
 from src.event_bus import event_q, log_q
-from src.dialogue_service import ConsoleInput
+from src.dialogue_service import GuiInput
 from src.utility.llm_gateway import STATUS
 from src.quit_helper import handle_quit
 import tkinter as tk
@@ -166,7 +166,7 @@ def start_gui(gs):
                     return
                 question_pending = True
             if gs.get("dialogue_npcs") or scope is not None:
-                event_q.put(ConsoleInput(raw if session_id else cmd, scope, session_id,
+                event_q.put(GuiInput(raw if session_id else cmd, scope, session_id,
                                          shown_choices.get(cmd) if not session_id else None))
             else:
                 event_q.put(cmd)
@@ -234,6 +234,9 @@ def start_gui(gs):
                                     note_lines.remove(waiting_note)
                                     changed = True
                                 label, color = STATUS[status]
+                                if status == "off":
+                                    label += {"trial_exhausted": "（試験回数終了）",
+                                              "not_authorized": "（未許可）"}.get(item.get("reason"), "")
                                 prefix = "Mock " if item.get("mock") else ""
                                 indicator.config(text=f"◆ {prefix}{label}", fg=color)
                                 if status in ("failed", "unknown", "limit", "stop"):

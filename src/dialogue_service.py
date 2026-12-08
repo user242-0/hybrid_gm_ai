@@ -6,7 +6,8 @@ from uuid import uuid4
 
 from src.event_bus import event_q, log_q
 from src.utility.llm_adapters import stub_reply
-from src.utility.llm_gateway import Result, Turn, game_mode
+from src.dialogue_context import build
+from src.utility.llm_gateway import Result, Turn, game_mode, _run_live
 from src.operation_reader import get_active_operation
 from src.utility.config_loader import get_rc_max_advance_minutes
 
@@ -35,6 +36,11 @@ class ConsoleInput:
     session_id: str | None
     choice: object | None = None
     submission_id: str = field(default_factory=lambda: uuid4().hex)
+
+
+@dataclass(frozen=True)
+class GuiInput(ConsoleInput):
+    """Only the Tk entry creates this event in the game."""
 
 
 @dataclass(frozen=True)
@@ -94,6 +100,7 @@ def background_allowed(state, actor_id, action, args, source, minutes):
 
 
 def _input_mode(state, session_id=None):
+    state.pop("dialogue_gui_session", None)
     state.pop("dialogue_pending", None)
     state.pop("dialogue_submissions", None)
     scope = session_id or uuid4().hex
@@ -178,17 +185,29 @@ def receive(state, event):
     profile = state["dialogue_npcs"][witness]
     reply = stub_reply(profile, event.text)
     gateway = state.get("offline_dialogue_gateway")
-    if gateway is None:
-        _status(event.scope, game_mode(), False)
+    mock = gateway is not None
+    mode = "eligible" if mock else game_mode()
+    if mode != "eligible":
+        _status(event.scope, mode, False)
         _commit(state, session, event.text, reply)
         return True
-    turn = gateway._issue_player_turn(session, event.scope, profile, event.text, event.submission_id)
-    state["dialogue_pending"] = (turn, world, event.text, reply)
-    _status(event.scope, "waiting", True, request_id=turn.request_id)
+    try:
+        prompt = build(profile, world["dialogue_history"], session, event.text)
+        if mock:
+            turn = gateway._issue_player_turn(session, event.scope, profile, event.text, event.submission_id,
+                                              prompt=prompt)
+        else:
+            turn = Turn(event.submission_id, session["session_id"], event.scope, actor, witness, actor, prompt)
+    except (KeyError, TypeError, ValueError):
+        _status(event.scope, "stop", mock, "invalid_context")
+        _commit(state, session, event.text, reply)
+        return True
+    state["dialogue_pending"] = (turn, world, event, reply, mock)
+    _status(event.scope, "waiting", mock, request_id=turn.request_id)
 
     def generate():
         try:
-            result = gateway.run(turn)
+            result = gateway.run(turn) if mock else _run_live(state, turn)
         except Exception:
             result = Result("stop", "worker_error")
         event_q.put(DialogueCompletion(turn, result))
@@ -205,12 +224,31 @@ def _status(scope, status, mock, reason="", request_id=None):
 
 
 @serialized
+def valid_live_turn(state, turn):
+    pending = state.get("dialogue_pending")
+    session = active(state)
+    if not pending or pending[0] is not turn or not session:
+        return False
+    _, world, event, _, mock = pending
+    actor = state.get("active_char")
+    return (not mock and type(event) is GuiInput and event.submission_id == turn.request_id
+            and state.get("running") is True and world is state["director_world"]
+            and session.get("status") == "open" and world["dialogue_history"][-1] is session
+            and session["session_id"] == event.session_id == event.scope == turn.scope
+            == state.get("dialogue_gui_session") == state["dialogue_input_scope"]
+            and session["actor_id"] == turn.actor == getattr(actor, "name", None)
+            and not getattr(actor, "is_npc", True) and session["witness_id"] == turn.speaker
+            and world["actor_locations"].get(turn.actor) == session["location"]
+            == state["dialogue_npcs"][turn.speaker]["location"])
+
+
+@serialized
 def complete(state, event):
     pending = state.get("dialogue_pending")
     session = active(state)
     if not pending or pending[0] is not event.turn or not session:
         return False
-    turn, world, question, fallback = state.pop("dialogue_pending")
+    turn, world, submitted, fallback, mock = state.pop("dialogue_pending")
     if (state.get("running") is False or world is not state["director_world"]
             or session["session_id"] != turn.session_id or state["dialogue_input_scope"] != turn.scope
             or (session["actor_id"], session["witness_id"]) != (turn.listener, turn.speaker)):
@@ -220,8 +258,10 @@ def complete(state, event):
         end(state, "contact_lost")
         return False
     result = event.result
-    _status(turn.scope, result.status, True, result.reason, turn.request_id)
-    _commit(state, session, question, {"text": result.text} if result.status == "success" else fallback)
+    _status(turn.scope, result.status, mock, result.reason, turn.request_id)
+    reply = ({"text": result.text, "reply_origin": "mock" if mock else result.origin,
+              "request_id": turn.request_id} if result.status == "success" else fallback)
+    _commit(state, session, submitted.text, reply)
     return True
 
 
@@ -231,6 +271,9 @@ def _commit(state, session, text, reply):
     at = _time(state["director_world"])
     question = _utterance(session, actor, witness, text, order, at)
     answer = _utterance(session, witness, actor, reply["text"], order + 1, at)
+    answer["reply_origin"] = reply.get("reply_origin", "stub")
+    if "request_id" in reply:
+        answer["request_id"] = reply["request_id"]
     if "testimony_id" in reply:
         answer["testimony_id"] = reply["testimony_id"]
     session["utterances"].extend((question, answer))

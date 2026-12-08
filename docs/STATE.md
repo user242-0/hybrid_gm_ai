@@ -5,10 +5,9 @@
 
 ## 再開するならここから
 
-- **現在地:** 62-B-2a完了。Windowsで全1,036テスト成功。GUI・一時台帳・Mockを手動確認し、`feature/session62-dialogue` の `35ef7a8` にプッシュ済み。
-- **次の10分:** 通常起動（灰色の◆／スタブ）で警察署の証人Aに一問。実接続できたら自分が聞きたい問いを一行だけ残す。
-- **62-B-2bの未確認事項:** 実モデルID・料金／為替・入出力上限・プロジェクト権限を確定してから、初回は一問だけ。詳細は [LLM_BUDGET.md](LLM_BUDGET.md)。
-- **後続:** 証言を聞いた刑事の認識がどう変わるかは62-B-3。会話履歴の人物別表示も後続の改善候補。
+- **現在地（2026-12-08）**　`feature/session62-dialogue` でSession62-B-2b完了。刑事と証人Aの実API試験は初回1問答と翌日の5問答を保存し、全件精算・照合済み。台帳は通常運用許可済み（`normal`）。**実通信はOFF**。試験記録は[開発日誌](LOGBOOK.md)へ。
+- **再開時**　通常はスタブで開発する。既存Jobは作業コピーを指定し、HUDでSaveより先にLoadする。実通信は本人の明示判断で[運用手順](LLM_BUDGET.md)に従う。通常運用の再開に初期化・再チャージ・許可の再発行は不要。
+- **次の10分**　62-B-3。保存済みの一発言から、刑事が聞いたこと、そこからどう解釈し得るか、まだ確かめていないことを書き分ける。
 
 
 ## 0. いま何を作ってる？
@@ -86,21 +85,35 @@ current_target と narrative_targetの違い：
   - （例）`python -m src.simulation --rc` / `python -m src.rc_ai` など
   - 現状のRC起動方法: TODO（確定したらここに1行で）
 
-## 2. いまの状態（3行で）
+## 2. 現在地と工程別の記録
+
+### Session62-B-2b — 証人Aの自由応答と再会（2026-12-08完了）
+
+- 文書整理後の `c00f65f` を基点に実装。Windowsのオフライン検証は全1,086件成功（既存1,036＋追加50）。実プレイでも、終了と日付変更をまたいで同じ世界をLoadし、前回の話を踏まえた会話が続いた。
+- 人物に許された知識と同じ二人の直近最大5往復を使い、Gatewayで予約・入力計測・生成・精算する。通常運用でも実通信対象はPlayerが刑事として証人Aに話す場合に限定。切替後も前の人物の履歴が画面に残る点は、人物別表示の改善候補。
+- **開発者所感（12月6日）**　証人にブラックコーヒーを買いたくなり、証言の裏付けも取りたくなった。GM-AIという舞台装置に記録された証人Aに、知性が宿ったと実感した記念日。これはプレイ体験の記録であり、LLMの内的状態についての科学的な結論は含まない。
+
+### 次工程 Session62-B-3 — 刑事のMemory・Beliefと会話履歴の接続
+
+- `dialogue_history` の話者・聞き手・発言ID・本文・時刻を出典とし、複数発言から読み取る証言、聞いた経験（Memory）、刑事の解釈（Belief）、世界の真実を分ける。自由応答の証言認定は未実装。「メールを見せられる」と聞いても、刑事が記録を直接確認したことにはならない。認識の変化が次の行動にどうつながるかを検討する。
+- コーヒー購入、物証確認、会社への連絡は必要になったときの舞台装置の候補。刑事（RC_AI）と証人Aの自律会話も将来課題。
+- 会話終了からSaveまでにゲーム内で半日近く経過した。原因は未調査。現実時間と世界時間を分け、観測・検証中にも世界が進む場合の扱いを検討する。
+
+以降の工程別メモは各記録日時点のもの。再開時の優先事項は冒頭を参照。
 
 ### Session62-B-2a — 通信許可・永続予算・非同期Dialogue（2026-12-03）
 
 - `feature/session62-dialogue` の1bコミット `fbbb5d2` を基点に実装。通常起動は `llm.mode=off` のスタブ。正規の刑事の一発言から、許可判定、五つの予算条件、永続予約、一回限りのMock送信、精算までを検証した。旧Guardは全モードの拒否を維持。
 - 台帳はWindowsユーザー単位でゲーム保存から独立。既定は未精算1件で新規通信を止める。会話は継続でき、応答待ちも背景RCが動く。Loadや終了で古くなった返答の費用は精算し、発言は新worldへ追加しない。運用・設定・CLI例は [LLM_BUDGET.md](LLM_BUDGET.md) に記載。
 - Windowsで全1,036件成功（従来918＋追加118、失敗・スキップ0）。Tk表示、SDKのメモリ内transport、別プロセス間排他、送信前後の強制終了を含む。2aの実装・検証中は実API通信・本番台帳操作ともに0件。手動確認済み、`35ef7a8` にプッシュ済み。
-- 2bの初回通信前に実モデルの入力上限、料金・為替、プロジェクト権限を確認する。切替後に前の人物の履歴が画面に残る既知課題は62-B-3までの改善候補。刑事のMemory・Beliefへの投影は後続工程。
+- 2aで保留した実モデルの入力計測と本番通信は2bで接続した。
 
 ### Session62-B-1b — 警察署での証人Aとの会話（2026-11-30）
 
-- `feature/session62-dialogue`、基点 `5c8cfef`。実装・自動テスト済み。GUIの手動確認後にコミット・プッシュする段階。
+- `feature/session62-dialogue`、基点 `5c8cfef`。実装・自動テスト・GUI手動確認済み。
 - 刑事のActorModeをWITNESSまたはPURSUEにし、`camera_skew_noticed` をInject。HUDで「聞き込みを始める」→「聞き込み先を一件選ぶ」。刑事が「警察署_控室」にいるとGUIの「証人に話しかける」から開始できる。自由入力・話題別スタブ・`/end`による終了に対応。
 - 1bの会話消費は0分。会話中も愉快犯の既存tickを維持し、wait/observeだけを発言間の残予算内で確定する。HUD Autoや切替など、参加者に干渉する行動は保留または拒否する。
-- `director_world.dialogue_history` が全発言を保持する。Saveは確定済みの一往復単位、Loadは履歴を再表示して通常入力へ戻る。証人Aの送信履歴に関する発言は `witness_a_email_time`。62-B-3では聞き手・発言IDを出典として参照できる。証言によるMemory・Beliefの投影は後続工程。
+- `director_world.dialogue_history` が全発言を保持する。Saveは確定済みの一往復単位、Loadは履歴を再表示して通常入力へ戻る。`witness_a_email_time` はスタブの固定証言に付くID。
 - ソケット・名前解決を遮断した全件テストは918 passed（失敗・スキップ0）。実TkのEntryとplayer_loopで5往復・通常Action復帰・Save/Loadを確認。実API通信なし。設定とAGENTS.mdの既存差分を保持。
 
 ### Session62-B-1a — LLM Guardの安全性整備（2026-11-24）
@@ -571,14 +584,16 @@ Chat（設計）でSession 60-2の結果を確認し、後続Sessionを設計す
   * Action Proposal DSL v0.1 を、実行系へ直結させる前に「提案→検問→ログ→表示」まで安全に通す
   * 次は、HUDに見えているAI提案を、どうやって自然に生成するか、またはプレイヤーがどう採用するかを段階的に設計する
 
-## 3. 直近の変更（最新3つだけ）
+## 3. 過去の変更メモ（2026年6月）
 * 2026-06-30: Session51-B: GUI直接行動のsame-location gatingを実装。talk/combat系は有効target + same-locationが必要になり、self-targetや別location targetでは表示・実行されない。`action_layer` / `interaction_scope` の最小メタデータも追加。
 * 2026-06-29: Session50: RC別location/discoveryを実装。active actorごとに現在地と発見を保持し、HUD refresh時にlegacy互換の `current_location` / `affordances.discoveries` へ同期する。HUD_DEBUGで刑事/愉快犯の発見が混ざらないことを確認。
 * 2026-06-21: Session 49-C: 60秒デモ撮影用に `HUD_DEMO=1` を追加。RO / Recommended / ProgressはデモHUDから隠し、ActorMode / location / discovery操作は残す。`HUD_DEBUG=1` は開発用フルHUD、両方無効なら通常HUD。
 
 ## 4. 次にやること
 
-### 次の優先タスク
+現在の優先タスクは第2節のSession62-B-3。以下は以前の検討メモとして残す。
+
+### 過去の候補
 
 1. Session56: rc_ai.py advisory v0 を検討する。
 2. RCContextBundleを入力に、認識・葛藤・desired_intent・preferred_action候補をread-onlyで出す。
@@ -586,7 +601,7 @@ Chat（設計）でSession 60-2の結果を確認し、後続Sessionを設計す
 4. move_to_locationがログに記録されない問題を別途 Session53-A-Fix-3 として調査する。
 
 ## 5. ブロッカー（止まってる理由があれば）
-（現状）大きなブロッカーなし。
+以下は過去の記録。実通信の停止理由と確認方法は[運用手順](LLM_BUDGET.md)を参照。
 
 * 既知課題: 愉快犯側で刑事と同じlocationにいても、有効な `actor_targets["愉快犯"] = "刑事"` が未設定ならtalk/combat系は出ない。これは安全側の挙動であり、actor別target導入時に整理する。
 
@@ -615,7 +630,7 @@ Chat（設計）でSession 60-2の結果を確認し、後続Sessionを設計す
 - `staging/*` または `integration/*`
   - Demo #1 以降の開発成果を一時統合するブランチ。
   - Session50以降の実装は、まずここへ集約してからmain mergeを判断する。
-  - 現在の作業ブランチは `staging/session50-actor-view`。
+  - Session50当時の作業ブランチは `staging/session50-actor-view`。
 
 - `feature/*`
   - 個別実装用ブランチ。

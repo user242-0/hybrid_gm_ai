@@ -6,8 +6,10 @@ from pathlib import Path
 import sys
 from tempfile import gettempdir
 
-from src.utility.llm_budget import Ledger, production_directory
-from src.utility.llm_policy import UNIT, SafetyError, integer, read_config, require
+from datetime import datetime
+from src.utility.llm_budget import JST, Ledger, production_directory
+from src.utility.llm_policy import (CONFIG, UNIT, SafetyError, cost, integer, live_config,
+                                    quote, read_config, require)
 
 
 def yen_amount(text):
@@ -28,6 +30,11 @@ def main(argv=None):
     group.add_argument("--initial", action="store_true", help="設定の初回予定額を明示加算")
     commands.add_parser("status")
     commands.add_parser("pending")
+    commands.add_parser("quote", help="確認済みの本番価格と最大予約額を検査。通信・台帳操作なし")
+    grant = commands.add_parser("authorize", help="実通信の段階を明示許可。初回以降は確認した台帳世代を指定")
+    grant.add_argument("stage", choices=("first", "limited", "normal"))
+    grant.add_argument("--count", type=int, choices=(3, 4, 5))
+    grant.add_argument("--reviewed-generation", type=int)
     resolve = commands.add_parser("resolve")
     resolve.add_argument("request_id")
     group = resolve.add_mutually_exclusive_group(required=True)
@@ -35,6 +42,12 @@ def main(argv=None):
     group.add_argument("--full-reserve", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.command == "quote":
+            live = live_config(CONFIG.parent, datetime.now(JST).date())
+            require(live["measure_input"], "no_verified_input_bound")
+            q = quote(live, "dialogue")
+            print(json.dumps(dict(quote=q, maximum_yen=str(Decimal(cost(q)) / UNIT)), indent=2))
+            return 0
         config = read_config()
         if args.sandbox is None:
             directory = production_directory()
@@ -51,6 +64,10 @@ def main(argv=None):
         elif args.command == "resolve":
             amount = None if args.full_reserve else yen_amount(args.verified_yen)
             ledger.resolve(args.request_id, amount)
+        elif args.command == "authorize":
+            require((args.stage == "limited") == (args.count is not None), "count_only_for_limited")
+            count = 1 if args.stage == "first" else args.count
+            ledger.authorize(args.stage, count, args.reviewed_generation)
         status = ledger.status(config)
         if args.command == "pending":
             output = {key: r for key, r in status["requests"].items() if r["state"] in ("reserved", "unknown")}

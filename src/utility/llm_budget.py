@@ -20,10 +20,11 @@ _LEDGER_SEAL = object()
 
 class ReservationReceipt:
     """Process-local, single-use proof of a committed reservation."""
-    def __init__(self, seal, request_id, quote):
+    def __init__(self, seal, request_id, quote, live=False):
         require(seal is _LEDGER_SEAL, "reservation_required")
         self._request_id = request_id
         self._quote = encoded(quote)
+        self.live = live
         self._lock = Lock()
 
     def consume(self, request_id, quote):
@@ -120,14 +121,39 @@ def summary(data, now, launch):
     return result
 
 
+def trial(data):
+    grants = data.get("grants", [])
+    if not grants:
+        return dict(stage="disabled", remaining=0, used=0)
+    grant = grants[-1]
+    used = sum(r.get("grant") == len(grants) for r in data["requests"].values())
+    remaining = None if grant["count"] is None else grant["count"] - used
+    require(remaining is None or remaining >= 0)
+    return dict(stage=grant["stage"], remaining=remaining, used=used)
+
+
 def validate(data):
-    fields(data, ("version", "unit", "ledger_id", "generation", "last_utc", "stop", "charges", "requests"))
-    require(integer(data["version"]) == 1 and data["unit"] == "microyen")
+    version = integer(data["version"])
+    require(version in (1, 2) and data["unit"] == "microyen")
+    fields(data, ("version", "unit", "ledger_id", "generation", "last_utc", "stop", "charges", "requests",
+                  *(("grants",) if version == 2 else ())))
     integer(data["generation"], 1)
     identifier(data["ledger_id"])
     require(data["stop"] in (None, "clock_rollback", "overrun", "conflicting_result",
                              "token_limit_exceeded", "price_mismatch"))
     last = timestamp(data["last_utc"])
+    grants = data.get("grants", [])
+    require(type(grants) is list and (version == 1 or grants))
+    counts = [0] * len(grants)
+    previous = None
+    for grant in grants:
+        fields(grant, ("stage", "count", "at"))
+        stage, count = grant["stage"], grant["count"]
+        require(timestamp(grant["at"]) <= last)
+        require((stage == "first" and previous in (None, "first") and integer(count) == 1)
+                or (stage == "limited" and previous in ("first", "limited") and 3 <= integer(count) <= 5)
+                or (stage == "normal" and previous == "limited" and count is None))
+        previous = stage
     require(type(data["charges"]) is dict and type(data["requests"]) is dict)
     for cid, charge in data["charges"].items():
         identifier(cid)
@@ -137,7 +163,19 @@ def validate(data):
     for rid, r in data["requests"].items():
         identifier(rid)
         fields(r, ("launch", "at", "day", "month", "controller", "purpose", "actor", "action",
-                   "quote", "reserved", "state", "amount", "result", "completed", "resolution"))
+                   "quote", "reserved", "state", "amount", "result", "completed", "resolution",
+                   *(("grant", "http", "measured") if "grant" in r else ())))
+        if "grant" in r:
+            index = integer(r["grant"], 1) - 1
+            require(index < len(grants) and timestamp(grants[index]["at"]) <= timestamp(r["at"]))
+            counts[index] += 1
+            require(type(r["http"]) is list and len(r["http"]) <= 2)
+            times = [timestamp(t) for t in r["http"]]
+            require(times == sorted(times) and all(timestamp(r["at"]) <= t <= last for t in times))
+            if r["measured"] is not None:
+                require(times and integer(r["measured"], 1) <= r["quote"]["max_input"])
+            else:
+                require(len(times) < 2 and r["state"] != "settled")
         identifier(r["launch"])
         require(timestamp(r["at"]) <= last and buckets(r["at"]) == (r["day"], r["month"]))
         require((r["controller"], r["purpose"], r["actor"], r["action"])
@@ -159,6 +197,10 @@ def validate(data):
             for key in ("reason", "provider_id", "model", "tier"):
                 if result[key] is not None:
                     identifier(result[key])
+            if result["reason"] == "price_mismatch":
+                require(data["stop"] is not None)
+                if result["usage"] is not None:
+                    cost(r["quote"], result["usage"])  # Validate only. The tariff is unconfirmed.
         if r["state"] == "settled":
             require(result and result["reason"] == "ok" and result["model"] == r["quote"]["model"]
                     and result["tier"] == r["quote"]["tier"] and result["usage"] is not None
@@ -167,7 +209,8 @@ def validate(data):
             require(r["amount"] == 0 and result and result["reason"] == "unsent")
         elif r["state"] == "unknown":
             require(result and result["reason"] in ("communication_failure", "timeout",
-                    "unknown_usage", "price_mismatch") and result["usage"] is None)
+                    "unknown_usage", "price_mismatch"))
+            require(result["usage"] is None or result["reason"] == "price_mismatch")
         if r["state"] == "resolved":
             fields(r["resolution"], ("method", "at", "amount"))
             require(r["resolution"]["method"] in ("provider_verified", "full_reserve")
@@ -179,6 +222,9 @@ def validate(data):
             require(r["resolution"] is None)
         if r["amount"] is not None and r["amount"] > r["reserved"]:
             require(data["stop"] is not None)
+    for i, grant in enumerate(grants):
+        if grant["count"] is not None:
+            require(counts[i] <= grant["count"] and (i == len(grants)-1 or counts[i] == grant["count"]))
     require(sum(r["state"] == "reserved" for r in data["requests"].values()) <= 1)
     available = (sum(c["amount"] for c in data["charges"].values())
                  - sum(r["reserved"] if r["state"] in PENDING else r["amount"]
@@ -256,6 +302,9 @@ class Ledger:
             data = self._read()
             now = self.now()
             result = summary(data, now, self.launch)
+            result.update(trial=trial(data), grants=data.get("grants", []))
+            result["trial_stop"] = (None if result["trial"]["remaining"] != 0 else
+                                    "trial_exhausted" if data.get("grants") else "not_authorized")
             rows = data["requests"]
             result.update(unit=data["unit"], ledger_id=data["ledger_id"], generation=data["generation"],
                           limits_yen=config["limits_yen"], requests=rows,
@@ -279,7 +328,29 @@ class Ledger:
                         break
             return result
 
-    def reserve(self, request_id, q, config, per_minute):
+    def authorize(self, stage, count, reviewed_generation=None):
+        """Only an explicit CLI operation upgrades v1. Remaining uses derive from durable rows."""
+        with file_lock(self.flight_lock), file_lock(self.lock):
+            data = self._read()
+            require(not data["stop"] and not any(r["state"] in PENDING for r in data["requests"].values()),
+                    "resolve_before_authorizing")
+            current = trial(data)
+            require(current["remaining"] == 0, "already_authorized")
+            prior = current["stage"]
+            if prior == "disabled":
+                require(stage == "first", "first_required")
+            else:
+                require(reviewed_generation == data["generation"], "review_current_generation")
+                settled = any(r.get("grant") == len(data["grants"]) and r["state"] == "settled"
+                              for r in data["requests"].values())
+                next_stage = {"first": "limited", "limited": "normal"}[prior]
+                require(stage == prior or (settled and stage == next_stage), "review_trial_result")
+            now = self._advance(data)
+            data["version"] = 2
+            data.setdefault("grants", []).append(dict(stage=stage, count=count, at=now))
+            self._write(data)
+
+    def reserve(self, request_id, q, config, per_minute, *, live=False, max_http=2):
         identifier(request_id)
         validate_quote(q)
         amount = cost(q)
@@ -294,6 +365,10 @@ class Ledger:
             require(not any(r["state"] == "reserved" for r in rows.values()), "in_flight_or_interrupted")
             if config["unknown_cost_policy"] == "block":
                 require(not any(r["state"] == "unknown" for r in rows.values()), "unknown_cost")
+            if live:
+                require(trial(data)["remaining"] != 0, "trial_exhausted" if data.get("grants") else "not_authorized")
+                require(integer(max_http, 1) <= 2)
+                self._http_limit(rows, now, per_minute, max_http)
             cutoff = timestamp(now) - timedelta(minutes=1)
             if sum(timestamp(r["at"]) > cutoff for r in rows.values()) >= integer(per_minute, 1):
                 raise LimitReached("minute_limit")
@@ -308,8 +383,42 @@ class Ledger:
                                     controller="Player", purpose="dialogue", actor="刑事", action="start_dialogue",
                                     quote=q, reserved=amount, state="reserved", amount=None, result=None,
                                     completed=None, resolution=None)
+            if live:
+                rows[request_id].update(grant=len(data["grants"]), http=[], measured=None)
             self._write(data)
-            return ReservationReceipt(_LEDGER_SEAL, request_id, q)
+            return ReservationReceipt(_LEDGER_SEAL, request_id, q, live)
+
+    @staticmethod
+    def _http_limit(rows, now, per_minute, needed):
+        cutoff = timestamp(now) - timedelta(minutes=1)
+        # Count earlier calls from completion (a conservative upper bound on send time).
+        used = sum(len(r.get("http", [])) for r in rows.values()
+                   if not r["completed"] or timestamp(r["completed"]) > cutoff)
+        if used + needed > min(6, integer(per_minute, 1)):
+            raise LimitReached("minute_http_limit")
+
+    def before_http(self, rid, q, config, per_minute, measured=None):
+        """Called at the HTTP boundary under flight.lock, never hold ledger.lock over I/O."""
+        with file_lock(self.lock):
+            data = self._read()
+            now = self._advance(data)
+            rows = data["requests"]
+            r = rows[rid]
+            require(not data["stop"] and r["state"] == "reserved" and r["launch"] == self.launch
+                    and r["quote"] == q and r["grant"] == len(data["grants"])
+                    and buckets(now)[0] == r["day"] <= q["valid_until"], "reservation_changed")
+            require(r["measured"] is None and len(r["http"]) <= int(measured is not None), "duplicate_http")
+            if measured is not None:
+                require(integer(measured, 1) <= q["max_input"], "input_limit")
+            self._http_limit(rows, now, per_minute, 1)
+            used = summary(data, now, self.launch)
+            limits = config["limits_yen"]
+            require(used["available"] >= 0 and r["reserved"] <= limits["request"] * UNIT
+                    and all(sum(used[k].values()) <= limits[k] * UNIT for k in ("launch", "day", "month")),
+                    "budget_changed")
+            r["http"].append(now)
+            r["measured"] = measured
+            self._write(data)
 
     def finish(self, rid, result):
         with file_lock(self.lock):
@@ -330,6 +439,8 @@ class Ledger:
                     data["stop"] = "overrun"
                 elif result["usage"]["input"] > q["max_input"] or result["usage"]["output"] > q["max_output"]:
                     data["stop"] = "token_limit_exceeded"
+                elif "grant" in r and result["usage"]["input"] != r["measured"]:
+                    data["stop"] = "price_mismatch"
             elif result["reason"] == "unsent":
                 r.update(amount=0, state="cancelled")
             else:

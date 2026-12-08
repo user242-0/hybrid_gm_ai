@@ -510,6 +510,7 @@ def rc_tick(rc_char, gs):
 @dialogue_service.serialized
 def dispatch_console_input(gs, actor, cmd, num_choice_map):
     """Route the submitted view's input before interpreting any Action number."""
+    from_gui = type(cmd) is dialogue_service.GuiInput and not USE_CLI
     if isinstance(cmd, dialogue_service.DialogueCompletion):
         dialogue_service.complete(gs, cmd)
         return None
@@ -544,12 +545,16 @@ def dispatch_console_input(gs, actor, cmd, num_choice_map):
         return None
     action_id = parts[0]
     args = selected_choice_args if selected_choice_args is not None else parts[1:]
-    return dispatch_action(
+    outcome = dispatch_action(
         action_id,
         actor_obj=exec_actor,
         args=args,
         source="CLI" if USE_CLI else "GUI",
     )
+    session = dialogue_service.active(gs)
+    if from_gui and choice is not None and action_id == dialogue_service.START_ACTION and session:
+        gs["dialogue_gui_session"] = session["session_id"]
+    return outcome
 
 
 def player_loop(gs):

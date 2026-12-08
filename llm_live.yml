@@ -1,0 +1,18 @@
+{
+  "provider": "openai",
+  "measure_input": true,
+  "confirmed_version": null,
+  "checked_on": "2026-12-05",
+  "source": "https://developers.openai.com/api/docs/pricing",
+  "model": "gpt-6.2-sol",
+  "pricing": {
+    "version": "live-2026-12-05",
+    "valid_until": "2026-12-12",
+    "tier": "default",
+    "yen_per_usd": "170",
+    "cost_factor": "1.10",
+    "margin": "1.10",
+    "rates": {"gpt-6.2-sol": {"input": "2", "cached": "0.10", "written": "2.50", "output": "10"}}
+  },
+  "request": {"max_input": 4000, "max_output": 1024, "timeout_seconds": 45, "reasoning": "low"}
+}

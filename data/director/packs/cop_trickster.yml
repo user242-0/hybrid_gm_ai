@@ -1,8 +1,16 @@
 dialogue_npcs:
   witness_a:
     name: 証人A
-    role: 現場近くに居合わせた一般市民
-    personality: 協力的だが、事件に関わることには少し不安がある。
+    role: 現場近くに居合わせた30代男性。会社員で、社内の地位は高くない。
+    personality: 真面目で協力的。事件に関わるのが少し怖い。自然で温かい日本語で話す。
+    unspecified: 本名、容姿、犯人を見たかどうか
+    facts:
+      - kind: core
+        known_by: ["witness_a"]
+        reply_ref: witness_a_email_time
+      - kind: peripheral
+        known_by: ["witness_a"]
+        text: 夜、スマートフォンで仕事の連絡を済ませ、帰ろうとしていた。
     location: 警察署_控室
     contact:
       actor: 刑事

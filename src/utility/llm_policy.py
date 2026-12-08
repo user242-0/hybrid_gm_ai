@@ -1,4 +1,4 @@
-"""Offline policy and cost arithmetic. Amounts on disk are integer microyen."""
+"""Policy and cost arithmetic. Amounts on disk are integer microyen."""
 from datetime import date
 from decimal import Decimal, ROUND_CEILING, localcontext
 import json
@@ -144,6 +144,34 @@ def permitted(config, controller, purpose, actor, action):
         if "include_" + key in rule and value not in rule["include_" + key]:
             return False
     return True
+
+
+def live_config(directory, today):
+    """Shared limits/matrix, separate dated live quote. Never inherit the offline tariff."""
+    c = read_config(directory / CONFIG.name)
+    live = strict_read(directory / "llm_live.yml")
+    fields(live, ("provider", "measure_input", "confirmed_version", "checked_on", "source",
+                  "model", "pricing", "request"))
+    require(live["provider"] == "openai" and live["model"] == "gpt-6.2-sol"
+            and c["models"]["dialogue"] == live["model"], "unsupported_provider_or_model")
+    require(type(live["measure_input"]) is bool)
+    require(live["source"] == "https://developers.openai.com/api/docs/pricing")
+    pricing = live["pricing"]
+    fields(pricing, ("version", "valid_until", "tier", "yen_per_usd", "cost_factor", "margin", "rates"))
+    checked = date.fromisoformat(live["checked_on"])
+    expires = date.fromisoformat(pricing["valid_until"])
+    require(checked <= today <= expires and (expires-checked).days <= 7, "expired_price")
+    require(pricing["version"] == "live-" + checked.isoformat()
+            and live["confirmed_version"] == pricing["version"], "verify_live_prices_and_conversion")
+    fields(pricing["rates"], (live["model"],))
+    request = live["request"]
+    fields(request, ("max_input", "max_output", "timeout_seconds", "reasoning"))
+    require(integer(request["max_input"], 1) <= 4000 and integer(request["max_output"], 1) <= 1024
+            and integer(request["timeout_seconds"], 1) <= 120 and request["reasoning"] == "low")
+    require(c["unknown_cost_policy"] == "block", "live_requires_block")
+    c.update(pricing=pricing, request=request, provider=live["provider"], measure_input=live["measure_input"])
+    quote(c, "dialogue")
+    return c
 
 
 def cost(q, usage=None):
