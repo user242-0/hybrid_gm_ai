@@ -20,6 +20,10 @@ from src.game_context import GameContext
 from src.init_state import init_game_state
 from src.operation_reader import get_active_operation
 from src.rc_context import build_rc_context_bundle
+from src.rc_memory import (
+    get_actor_memory_sources, get_recent_actor_memories, project_dialogue_to_rc_memory,
+    project_pending_rc_memories, record_actor_memory,
+)
 from src.scheduler import Scheduler
 from src.ui.action_pipeline import ActionPipeline
 from src.ui.hud_callbacks import HUDCallbacks
@@ -126,7 +130,24 @@ def test_exchange_identity_repeated_testimony_and_return_to_actions(game):
         assert (r["session_id"], r["testimony_id"], r["speaker_id"], r["listener_id"]) == (
             session["session_id"], "witness_a_email_time", "witness_a", "刑事")
         assert "21時12分" in r["text"] and "カメラ" not in r["text"]
-    assert all(world[k] == before[k] for k in before if k != "dialogue_history")
+    expected = deepcopy(before)
+    expected["dialogue_history"] = world["dialogue_history"]
+    memories = world["actor_memories"]["刑事"][len(before["actor_memories"]["刑事"]):]
+    expected["actor_memories"]["刑事"].extend(memories)
+    assert world == expected
+    assert len(memories) == 9
+    assert all(m["kind"] == "dialogue_heard" and m["actor_id"] == "刑事" for m in memories)
+    assert [m["source_utterance_id"] for m in memories] == [r["utterance_id"] for r in rows[1::2]]
+    assert all(not {"text", "testimony_id", "reply_origin", "request_id"}.intersection(m) for m in memories)
+    assert len({m["memory_id"] for m in memories}) == 9
+    pairs = get_actor_memory_sources(world, "刑事")
+    assert [reply for _, reply in pairs if reply] == rows[1::2]
+    assert not get_actor_memory_sources(world, "愉快犯")
+    assert not get_actor_memory_sources(world, "witness_a")
+    assert project_dialogue_to_rc_memory(world, rows[0]["utterance_id"]) is None
+    assert project_dialogue_to_rc_memory(world, rows[-1]["utterance_id"]) == memories[-1]
+    assert record_actor_memory(world, memories[0]) == memories[0]
+    assert world == expected
     bundle = build_rc_context_bundle("愉快犯", state, game.director)
     assert "21時12分" not in str(bundle) and "witness_a_email_time" not in str(bundle)
     say(game, "/end")
@@ -136,6 +157,202 @@ def test_exchange_identity_repeated_testimony_and_return_to_actions(game):
     assert second.executed and second.value != session["session_id"]
     say(game, "/end")
     assert len(world["dialogue_history"]) == 2
+    assert get_actor_memory_sources(world, "刑事") == pairs
+
+
+def test_six_legacy_replies_load_inspect_and_resave(game, tmp_path, monkeypatch, capsys):
+    """Synthetic 1 + 5 exchanges. Never open a user's save or run a provider."""
+    world = game.director_world
+    first = open_session(game)
+    say(game, "当日")
+    say(game, "/end")
+    assert run(game, dialogue.START_ACTION, "witness_a").executed
+    for question in ("こんにちは", "天気", "物音", "メール", "ありがとう"):
+        say(game, question)
+    say(game, "/end")
+    replies = []
+    for session in world["dialogue_history"]:
+        for i in range(0, len(session["utterances"]), 2):
+            question, answer = session["utterances"][i:i + 2]
+            question["at"] = answer["at"] = 100 + len(replies)
+            answer.pop("testimony_id", None)
+            answer.update(reply_origin="openai", request_id=f"fixture-{len(replies)}")
+            replies.append(deepcopy(answer))
+    assert len(first["utterances"]) == 2 and len(replies) == 6
+    world["actor_memories"]["刑事"] = [
+        m for m in world["actor_memories"]["刑事"] if m["kind"] == "operation_progress"
+    ]
+    operation, = world["actor_memories"]["刑事"]
+    callbacks = hud(game)
+    callbacks.on_save()
+    path = tmp_path / "director_world.yml"
+    original = path.read_bytes()
+    before = deepcopy(world)
+    monkeypatch.setattr(dialogue, "_run_live", lambda *_: pytest.fail("Load must stay offline"))
+    # Both loading an old file again and loading the upgraded copy must be idempotent.
+    snapshots = []
+    for step in range(3):
+        callbacks.on_load()
+        loaded = game.director_world
+        assert loaded["dialogue_history"] == before["dialogue_history"]
+        for key in ("actor_beliefs", "actor_discoveries", "clock_min", "investigation_progress"):
+            assert loaded.get(key) == before.get(key)
+        assert get_active_operation(loaded, "刑事") == get_active_operation(before, "刑事")
+        pairs = get_actor_memory_sources(loaded, "刑事")
+        assert pairs[0] == (operation, None)
+        assert [r for m, r in pairs[1:]] == replies
+        assert [m["at"] for m, r in pairs[1:]] == list(range(100, 106))
+        assert get_recent_actor_memories(loaded, "刑事") == [m for m, _ in pairs[-5:]]
+        assert project_pending_rc_memories(loaded) == []
+        snapshots.append(deepcopy(loaded["actor_memories"]))
+        pairs[1][1]["text"] = "detached"
+        pairs[1][0]["summary"] = "detached"
+        assert get_actor_memory_sources(loaded, "刑事")[1][1] == replies[0]
+        assert loaded["actor_memories"] == snapshots[-1]
+        if step < 2:
+            assert path.read_bytes() == original
+        if step == 1:
+            callbacks.on_save()
+    assert snapshots[0] == snapshots[1] == snapshots[2]
+    capsys.readouterr()
+    snapshot = deepcopy(loaded)
+    callbacks.on_show_memories()
+    report = capsys.readouterr().out
+    assert "actor=刑事 dialogue_heard=6 operation_progress=1" in report
+    for reply in replies:
+        assert f"speaker=witness_a at={reply['at']} origin=openai" in report
+        assert reply["utterance_id"] in report and reply["request_id"] not in report
+    assert loaded == snapshot
+    game.game_state["active_char"] = game.game_state["party"]["愉快犯"]
+    callbacks.on_show_memories()
+    other = capsys.readouterr().out
+    assert "actor=愉快犯 dialogue_heard=0" in other and "witness_a" not in other
+    path.write_text("clock_min: 4\n", encoding="utf-8")
+    callbacks.on_load()
+    assert get_actor_memory_sources(game.director_world, "刑事") == []
+
+
+@pytest.mark.parametrize("damage", [
+    "wrong_actor", "wrong_witness", "speaker", "listener", "question", "sid", "order",
+    "bool_order", "missing_time", "time_mismatch", "blank", "id", "duplicate_id",
+    "duplicate_session", "partial", "missing_row",
+])
+def test_only_complete_unambiguous_pairs_become_memory(game, damage):
+    session = open_session(game)
+    say(game, "メール")
+    q, a = session["utterances"]
+    world = {"dialogue_history": [session]}
+    if damage == "wrong_actor":
+        session["actor_id"] = "愉快犯"
+    elif damage == "wrong_witness":
+        session["witness_id"] = "other"
+    elif damage == "speaker":
+        a["speaker_id"] = "刑事"
+    elif damage == "listener":
+        a["listener_id"] = "愉快犯"
+    elif damage == "question":
+        q["listener_id"] = "other"
+    elif damage == "sid":
+        a["session_id"] = "other"
+    elif damage == "order":
+        a["order"] = 4
+    elif damage == "bool_order":
+        q["order"] = True
+    elif damage == "missing_time":
+        del a["at"]
+    elif damage == "time_mismatch":
+        a["at"] += 1
+    elif damage == "blank":
+        a["text"] = " "
+    elif damage == "id":
+        a["utterance_id"] = "wrong"
+    elif damage == "duplicate_id":
+        session["utterances"].append(deepcopy(a))
+    elif damage == "duplicate_session":
+        world["dialogue_history"].append(deepcopy(session))
+    elif damage == "partial":
+        session["utterances"].pop()
+    elif damage == "missing_row":
+        session["utterances"][0] = None
+    before = deepcopy(world)
+    assert project_pending_rc_memories(world) == []
+    assert world == before
+
+
+def test_load_skips_malformed_history_and_keeps_unknown_origin(game, capsys):
+    session = open_session(game)
+    say(game, "天気")
+    say(game, "ありがとう")
+    session["utterances"][0] = {}
+    answer = session["utterances"][-1]
+    del answer["reply_origin"]
+    world = game.director_world
+    world.pop("actor_memories")
+    world.pop("operation_transition_history")
+    world.pop("actor_beliefs")
+    world["dialogue_history"].insert(0, None)
+    callbacks = hud(game)
+    callbacks.on_save()
+    callbacks.on_load()
+    loaded = game.director_world
+    (memory, original), = get_actor_memory_sources(loaded, "刑事")
+    assert original == answer and "reply_origin" not in original
+    assert not loaded.get("actor_beliefs")
+    callbacks.on_show_memories()
+    assert "origin=unknown" in capsys.readouterr().out
+    assert record_actor_memory(loaded, dict(memory, actor_id="愉快犯")) is None
+    assert record_actor_memory(loaded, dict(memory, at=9999)) is None
+    assert record_actor_memory({}, memory) is None
+    loaded["dialogue_history"] = []
+    assert get_recent_actor_memories(loaded, "刑事") == []
+    assert get_actor_memory_sources(loaded, "刑事") == []
+
+
+def test_partial_projection_uses_listener_and_preserves_conflicts(game, caplog):
+    session = open_session(game)
+    say(game, "こんにちは")
+    say(game, "メール")
+    world = game.director_world
+    bucket = world["actor_memories"]["刑事"]
+    missing = bucket.pop()
+    game.game_state["active_char"] = game.game_state["party"]["愉快犯"]
+    assert project_pending_rc_memories(world) == [missing]
+    assert get_actor_memory_sources(world, "愉快犯") == []
+    bucket[-1]["memory_id"] = "damaged"
+    before = deepcopy(world)
+    assert project_pending_rc_memories(world) == []
+    assert "Conflicting dialogue memory" in caplog.text
+    assert world == before
+    assert [r for _, r in get_actor_memory_sources(world, "刑事") if r] == [session["utterances"][1]]
+
+
+def test_hud_memory_key_inspects_without_action(game, tk_root, capsys):
+    import tkinter as tk
+    from types import SimpleNamespace
+    from src.ui.director_hud import DirectorHUD
+
+    session = open_session(game)
+    say(game, "こんにちは")
+    before = deepcopy(game.director_world)
+    root = tk.Toplevel(tk_root)
+    try:
+        panel = SimpleNamespace(root=root, show_actor_mode_control=False, show_debug_controls=False)
+        game.director_hud = panel
+        hud(game).bind_to_hud()
+        DirectorHUD._bind_keys(panel)
+        root.update()
+        root.focus_force()
+        root.update()
+        capsys.readouterr()
+        for key in ("m", "M"):
+            root.event_generate(f"<Key-{key}>")
+            root.update()
+            report = capsys.readouterr().out
+            assert "dialogue_heard=1 operation_progress=1" in report
+            assert session["utterances"][1]["utterance_id"] in report
+        assert game.director_world == before
+    finally:
+        root.destroy()
 
 
 def test_outside_rc_clock_budget_and_tick_recovery(game, monkeypatch):
@@ -331,3 +548,4 @@ def test_save_waits_for_complete_exchange(game, monkeypatch):
     callbacks.on_load()
     restored, = game.director_world["dialogue_history"]
     assert restored["utterances"] == session["utterances"] and len(restored["utterances"]) == 2
+    assert get_actor_memory_sources(game.director_world, "刑事")[-1][1] == restored["utterances"][1]

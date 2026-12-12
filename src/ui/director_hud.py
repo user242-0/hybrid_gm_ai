@@ -239,6 +239,7 @@ class DirectorHUD:
         self.on_reroll: Optional[Callable[[], None]] = None
         self.on_save: Optional[Callable[[], None]] = None
         self.on_load: Optional[Callable[[], None]] = None
+        self.on_show_memories: Optional[Callable[[], None]] = None
         self.on_show_micro: Optional[Callable[[], None]] = None
         self.on_action_select: Optional[Callable[[object], None]] = None
         self.on_rc_advisory_execute: Optional[Callable[[], None]] = None
@@ -786,6 +787,8 @@ class DirectorHUD:
         root.bind("<Key-S>", lambda _: self.on_save and self.on_save())
         root.bind("<Key-l>", lambda _: self.on_load and self.on_load())
         root.bind("<Key-L>", lambda _: self.on_load and self.on_load())
+        root.bind("<Key-m>", lambda _: self.on_show_memories and self.on_show_memories())
+        root.bind("<Key-M>", lambda _: self.on_show_memories and self.on_show_memories())
         for idx, key in enumerate("123456789"):
             root.bind(
                 f"<Key-{key}>",

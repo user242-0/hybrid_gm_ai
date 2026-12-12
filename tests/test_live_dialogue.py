@@ -13,6 +13,7 @@ import pytest
 from scripts.llm_budget import main
 from src import dialogue_service as dialogue
 from src.dialogue_context import build
+from src.rc_memory import get_actor_memory_sources
 from src.utility import llm_gateway as gateway
 from src.utility.llm_budget import Ledger, file_lock
 from src.utility.llm_policy import UNIT, SafetyError, live_config, quote, read_config, strict_read
@@ -136,12 +137,14 @@ def test_bound_and_first_use(live, game, n):
         assert second["store"] is False and second["max_output_tokens"] == 1024
         assert second["prompt_cache_options"] == {"mode": "explicit", "ttl": "30m"}
     record = h.session["utterances"][-1]
+    assert [r for _, r in get_actor_memory_sources(game.director_world, "刑事") if r] == [record]
     assert record["reply_origin"] == ("openai" if ok else "stub")
     assert ("testimony_id" in record) != ok
     assert len(h.session["utterances"]) == 2
     hud(game).on_save()
     hud(game).on_load()
     assert game.director_world["dialogue_history"][-1]["utterances"][-1] == record
+    assert [r for _, r in get_actor_memory_sources(game.director_world, "刑事") if r] == [record]
     status = Ledger(h.book.directory, lambda: NOW).status(h.config)
     assert status["trial"] == dict(stage="first", used=1, remaining=0)
     row, = status["requests"].values()
@@ -323,6 +326,8 @@ def test_late_paid_response(live, game, monkeypatch, finish):
     h.finish()
     assert len(h.calls) == 2 and h.status()["settled"] == 673200
     assert not game.director_world["dialogue_history"][-1]["utterances"]
+
+    assert not any(r for _, r in get_actor_memory_sources(game.director_world, "刑事"))
 
 
 def test_context_uses_only_complete_pairs_and_known_facts(live):

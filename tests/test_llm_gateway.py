@@ -7,6 +7,7 @@ from threading import Event
 import pytest
 
 from src import dialogue_service as dialogue
+from src.rc_memory import get_actor_memory_sources
 from src.utility import llm_gateway as gateway
 from src.utility.llm_adapters import MockAdapter, OpenAIAdapter, Response
 from src.utility.llm_budget import Ledger
@@ -244,6 +245,7 @@ def test_delayed_world_actions_save_and_scoped_completion(tmp_path, game, monkey
         assert game.director_world["clock_min"] == state["dialogue_rc_minutes"] == 3
         hud(game).on_save()
         assert session["utterances"] == []
+        assert not any(reply for _, reply in get_actor_memory_sources(game.director_world, "刑事"))
         if finish == "load":
             hud(game).on_load()
         if finish == "end":
@@ -258,11 +260,14 @@ def test_delayed_world_actions_save_and_scoped_completion(tmp_path, game, monkey
     sim.dispatch_console_input(state, state["active_char"], event, {})
     assert g.adapter.calls == 1 and g.ledger.status(read_config())["settled"] > 0
     rows = game.director_world["dialogue_history"][0]["utterances"]
+    heard = [(m, r) for m, r in get_actor_memory_sources(game.director_world, "刑事") if r]
     if finish == "accept":
+        (memory, reply), = heard
+        assert memory["at"] == 3 and reply == rows[1] and reply["reply_origin"] == "mock"
         assert len(rows) == 2 and rows[1]["text"] == "模擬回答" and "testimony_id" not in rows[1]
         assert state["dialogue_rc_minutes"] == 3
     else:
-        assert not rows
+        assert not rows and not heard
 
 
 @pytest.mark.parametrize("status", ["off", "waiting", "success", "failed", "unknown", "limit", "stop"])

@@ -1,19 +1,24 @@
-"""Project objective Operation transitions into actor-scoped RC memories."""
+"""Actor memories refer to committed Operation events or heard dialogue."""
 
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
+import logging
 from typing import Any
 
 
 RC_MEMORY_SCHEMA_VERSION = "rc_memory_v0.1"
 RC_MEMORY_KIND = "operation_progress"
+DIALOGUE_HEARD = "dialogue_heard"
 ACTOR_MEMORIES_KEY = "actor_memories"
 RECENT_MEMORY_LIMIT = 5
 
 _TRANSITION_SCHEMA_VERSION = "operation_transition_v0.1"
 _TRANSITION_KIND = "operation_transition"
 _DETECTIVE_ID = "刑事"
+_WITNESS_ID = "witness_a"
+_log = logging.getLogger(__name__)
 
 _TRANSITION_REQUIRED_FIELDS = (
     "schema_version",
@@ -58,6 +63,91 @@ def _valid_required_string(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _valid_line(row, sid, order, speaker, listener):
+    return (
+        isinstance(row, dict)
+        and row.get("session_id") == sid
+        and type(row.get("order")) is int and row["order"] == order
+        and row.get("utterance_id") == f"{sid}:{order}"
+        and row.get("speaker_id") == speaker and row.get("listener_id") == listener
+        and type(row.get("at")) is int and row["at"] >= 0
+        and _valid_required_string(row.get("text"))
+    )
+
+
+def _dialogue_sources(world, *, diagnose=False):
+    """Index unambiguous, complete pairs in this world only. Never consult active_char."""
+    history = world.get("dialogue_history", [])
+    if not isinstance(history, list):
+        if diagnose:
+            _log.warning("Invalid dialogue_history; skipped dialogue memory projection")
+        return {}
+    sessions = Counter()
+    ids = Counter()
+    for session in history:
+        if not isinstance(session, dict):
+            continue
+        sid = session.get("session_id")
+        if _valid_required_string(sid):
+            sessions[sid] += 1
+        rows = session.get("utterances")
+        if isinstance(rows, list):
+            ids.update(r["utterance_id"] for r in rows
+                       if isinstance(r, dict) and _valid_required_string(r.get("utterance_id")))
+
+    sources = {}
+    skipped = 0
+    for session in history:
+        if not isinstance(session, dict):
+            skipped += 1
+            continue
+        sid = session.get("session_id")
+        actor, witness = session.get("actor_id"), session.get("witness_id")
+        rows = session.get("utterances")
+        if (not _valid_required_string(sid) or sessions[sid] != 1
+                or (actor, witness) != (_DETECTIVE_ID, _WITNESS_ID)
+                or not isinstance(rows, list)):
+            skipped += 1
+            continue
+        skipped += len(rows) % 2
+        for i in range(0, len(rows) - 1, 2):
+            question, answer = rows[i:i + 2]
+            if (not _valid_line(question, sid, i + 1, actor, witness)
+                    or not _valid_line(answer, sid, i + 2, witness, actor)
+                    or question["at"] != answer["at"]
+                    or ids[question["utterance_id"]] != 1 or ids[answer["utterance_id"]] != 1):
+                skipped += 1
+                continue
+            sources[answer["utterance_id"]] = answer
+    if diagnose and skipped:
+        _log.warning("Skipped %d unsupported, ambiguous or incomplete dialogue records", skipped)
+    return sources
+
+
+def _heard_memory(answer):
+    actor = answer["listener_id"]
+    source = "dialogue:" + answer["utterance_id"]
+    return {
+        "schema_version": RC_MEMORY_SCHEMA_VERSION,
+        "memory_id": f"memory:{actor}:{source}",
+        "kind": DIALOGUE_HEARD,
+        "memory_key": "heard_utterance",
+        "actor_id": actor,
+        "source_event_id": source,
+        "source_utterance_id": answer["utterance_id"],
+        "session_id": answer["session_id"],
+        "speaker_id": answer["speaker_id"],
+        "at": answer["at"],
+        "summary": "証人Aの発言を聞いた",
+    }
+
+
+def _matches_source(memory, sources):
+    uid = memory.get("source_utterance_id")
+    return (_valid_required_string(uid) and uid in sources
+            and type(memory.get("at")) is int and memory == _heard_memory(sources[uid]))
+
+
 def _expected_transition_event_id(event: dict) -> str:
     return ":".join(
         (
@@ -71,7 +161,7 @@ def _expected_transition_event_id(event: dict) -> str:
     )
 
 
-def _is_valid_memory(memory: Any) -> bool:
+def _is_operation_memory(memory: Any) -> bool:
     if not isinstance(memory, dict):
         return False
     if any(
@@ -89,7 +179,7 @@ def _is_valid_memory(memory: Any) -> bool:
 
 def _find_existing_memory(bucket: list, memory: dict) -> dict | None:
     for existing in bucket:
-        if not _is_valid_memory(existing):
+        if not _is_operation_memory(existing):
             continue
         if existing.get("memory_id") == memory["memory_id"]:
             return existing
@@ -136,44 +226,77 @@ def build_rc_memory_from_transition(
     }
 
 
-def record_actor_memory(
-    world: dict | None,
-    memory: dict | None,
-) -> dict | None:
-    """Append one valid actor Memory and return a detached stored record."""
-
-    if not isinstance(world, dict) or not _is_valid_memory(memory):
+def _memory_bucket(world, actor_id):
+    actors = world.setdefault(ACTOR_MEMORIES_KEY, {})
+    if not isinstance(actors, dict):
         return None
+    bucket = actors.setdefault(actor_id, [])
+    return bucket if isinstance(bucket, list) else None
 
-    actor_id = memory["actor_id"]
-    if ACTOR_MEMORIES_KEY in world:
-        actor_memories = world.get(ACTOR_MEMORIES_KEY)
-        if not isinstance(actor_memories, dict):
+
+def _store_heard(world, answers, *, only_new=False):
+    """Store validated replies for the single supported listener, in history order."""
+    if not answers:
+        return []
+    bucket = _memory_bucket(world, answers[0]["listener_id"])
+    if bucket is None:
+        _log.warning("Invalid actor memory storage; dialogue history retained")
+        return []
+    existing = {}
+    for item in bucket:
+        if not isinstance(item, dict):
+            continue
+        if _valid_required_string(item.get("memory_id")):
+            existing[item["memory_id"]] = item
+        # A damaged ID must not cause a second record for the same utterance.
+        if item.get("kind") == DIALOGUE_HEARD and _valid_required_string(item.get("source_utterance_id")):
+            existing[f"memory:{_DETECTIVE_ID}:dialogue:{item['source_utterance_id']}"] = item
+    stored = []
+    for answer in answers:
+        memory = _heard_memory(answer)
+        key = memory["memory_id"]
+        if key not in existing:
+            bucket.append(memory)
+            existing[key] = memory
+        elif existing[key] != memory or type(existing[key].get("at")) is not int:
+            _log.warning("Conflicting dialogue memory; preserved original records")
+            continue
+        elif only_new:
+            continue
+        stored.append(deepcopy(memory))
+    return stored
+
+
+def project_dialogue_to_rc_memory(world: dict, utterance_id: str) -> dict | None:
+    """Only a committed reply can create a heard experience."""
+    answer = _dialogue_sources(world).get(utterance_id)
+    if answer is None:
+        _log.warning("Dialogue reply could not be verified; no memory recorded")
+        return None
+    stored = _store_heard(world, [answer])
+    return stored[0] if stored else None
+
+
+def record_actor_memory(world: dict | None, memory: dict | None) -> dict | None:
+    """Append one valid actor Memory and return a detached stored record."""
+    if not isinstance(world, dict) or not isinstance(memory, dict):
+        return None
+    if memory.get("kind") == DIALOGUE_HEARD:
+        sources = _dialogue_sources(world)
+        if not _matches_source(memory, sources):
             return None
-    else:
-        actor_memories = None
-
-    bucket = None
-    if actor_memories is not None and actor_id in actor_memories:
-        bucket = actor_memories[actor_id]
-        if not isinstance(bucket, list):
-            return None
-
-    if isinstance(bucket, list):
-        existing = _find_existing_memory(bucket, memory)
-        if existing is not None:
-            return deepcopy(existing)
-
-    if actor_memories is None:
-        actor_memories = {}
-        world[ACTOR_MEMORIES_KEY] = actor_memories
-    if actor_id not in actor_memories:
-        bucket = []
-        actor_memories[actor_id] = bucket
-
-    stored_memory = deepcopy(memory)
-    bucket.append(stored_memory)
-    return deepcopy(stored_memory)
+        stored = _store_heard(world, [sources[memory["source_utterance_id"]]])
+        return stored[0] if stored else None
+    if not _is_operation_memory(memory):
+        return None
+    bucket = _memory_bucket(world, memory["actor_id"])
+    if bucket is None:
+        return None
+    existing = _find_existing_memory(bucket, memory)
+    if existing is not None:
+        return deepcopy(existing)
+    bucket.append(deepcopy(memory))
+    return deepcopy(memory)
 
 
 def project_transition_to_rc_memory(
@@ -195,7 +318,7 @@ def project_pending_rc_memories(world: dict | None) -> list[dict]:
         return []
     history = world.get("operation_transition_history")
     if not isinstance(history, list):
-        return []
+        history = []
 
     added: list[dict] = []
     for transition_event in history:
@@ -220,7 +343,34 @@ def project_pending_rc_memories(world: dict | None) -> list[dict]:
         except Exception:
             # A malformed or unexpectedly hostile event must not block later ones.
             continue
+    answers = _dialogue_sources(world, diagnose=True)
+    added.extend(_store_heard(world, list(answers.values()), only_new=True))
     return added
+
+
+def _actor_records(world, actor_id):
+    if not isinstance(world, dict) or not _valid_required_string(actor_id):
+        return
+    actors = world.get(ACTOR_MEMORIES_KEY)
+    bucket = actors.get(actor_id) if isinstance(actors, dict) else None
+    if not isinstance(bucket, list):
+        return
+    sources = None
+    for memory in bucket:
+        if not isinstance(memory, dict) or memory.get("actor_id") != actor_id:
+            continue
+        if _is_operation_memory(memory):
+            yield memory, None
+        elif memory.get("kind") == DIALOGUE_HEARD and actor_id == _DETECTIVE_ID:
+            if sources is None:
+                sources = _dialogue_sources(world)
+            if _matches_source(memory, sources):
+                yield memory, sources[memory["source_utterance_id"]]
+
+
+def get_actor_memory_sources(world: dict | None, actor_id: str) -> list:
+    """All valid (memory, original reply or None for Operation) pairs, detached."""
+    return deepcopy(list(_actor_records(world, actor_id)))
 
 
 def get_recent_actor_memories(
@@ -231,21 +381,7 @@ def get_recent_actor_memories(
 ) -> list[dict]:
     """Return a detached oldest-to-newest window of valid actor Memories."""
 
-    if not isinstance(world, dict) or not _valid_required_string(actor_id):
-        return []
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         return []
-
-    actor_memories = world.get(ACTOR_MEMORIES_KEY)
-    if not isinstance(actor_memories, dict):
-        return []
-    bucket = actor_memories.get(actor_id)
-    if not isinstance(bucket, list):
-        return []
-
-    valid = [
-        memory
-        for memory in bucket
-        if _is_valid_memory(memory) and memory.get("actor_id") == actor_id
-    ]
+    valid = [memory for memory, _ in _actor_records(world, actor_id)]
     return deepcopy(valid[-limit:])

@@ -1,4 +1,4 @@
-"""One local conversation. Only dialogue_history belongs to the saved world."""
+"""One local conversation. Save confirmed exchanges and their listener's memories."""
 from dataclasses import dataclass, field
 from functools import wraps
 from threading import RLock, Thread
@@ -9,6 +9,7 @@ from src.utility.llm_adapters import stub_reply
 from src.dialogue_context import build
 from src.utility.llm_gateway import Result, Turn, game_mode, _run_live
 from src.operation_reader import get_active_operation
+from src.rc_memory import project_dialogue_to_rc_memory
 from src.utility.config_loader import get_rc_max_advance_minutes
 
 
@@ -277,6 +278,8 @@ def _commit(state, session, text, reply):
     if "testimony_id" in reply:
         answer["testimony_id"] = reply["testimony_id"]
     session["utterances"].extend((question, answer))
+    # Under world_lock, after acceptance and before Save or presentation.
+    project_dialogue_to_rc_memory(state["director_world"], answer["utterance_id"])
     _display(state, question)
     _display(state, answer)
 
@@ -287,8 +290,15 @@ def restore_view(state, world):
     state.pop("dialogue_rc_minutes", None)
     _input_mode(state)
     log_q.put({"mode": "dialogue_clear"})
-    for session in world.get("dialogue_history", []):
+    history = world.get("dialogue_history")
+    if not isinstance(history, list):
+        return
+    for session in history:
+        if not isinstance(session, dict) or not isinstance(session.get("utterances"), list):
+            continue
         if session.get("status") == "open":
             _close(session, world, "load")
         for utterance in session["utterances"]:
-            _display(state, utterance)
+            if (isinstance(utterance, dict) and isinstance(utterance.get("speaker_id"), str)
+                    and isinstance(utterance.get("text"), str)):
+                _display(state, utterance)

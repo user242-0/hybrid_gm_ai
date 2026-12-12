@@ -18,7 +18,7 @@ from src.perceived_world import build_perceived_world, format_perceived_world_su
 from src.rc_ai import RC_ADVISORY_SCHEMA_VERSION, generate_rc_advisory
 from src.rc_belief import project_pending_rc_beliefs
 from src.rc_context import build_rc_context_bundle
-from src.rc_memory import project_pending_rc_memories
+from src.rc_memory import get_actor_memory_sources, project_pending_rc_memories
 from src.utility.config_loader import is_hud_debug_enabled, is_hud_demo_enabled
 
 if TYPE_CHECKING:
@@ -816,6 +816,21 @@ class HUDCallbacks:
             return
         self.ai_step_once()
 
+    def on_show_memories(self) -> None:
+        """Director inspection only. Leave speech and provider IDs out of console logs."""
+        with dialogue_service.world_lock:
+            actor = getattr(self.ctx.game_state.get("active_char"), "name", None)
+            records = get_actor_memory_sources(self.ctx.director_world, actor)
+        heard = sum(reply is not None for _, reply in records)
+        print(f"[Memory] actor={actor} dialogue_heard={heard} operation_progress={len(records) - heard}")
+        for memory, reply in records:
+            if reply is None:
+                print(f"  operation_progress {memory['summary']}")
+            else:
+                print(f"  dialogue_heard speaker={memory['speaker_id']} at={memory['at']} "
+                      f"origin={reply.get('reply_origin') or 'unknown'} "
+                      f"utterance_id={memory['source_utterance_id']}")
+
     @dialogue_service.serialized
     def on_save(self) -> None:
         """ワールド状態を保存する"""
@@ -1156,6 +1171,7 @@ class HUDCallbacks:
         hud.on_reroll = self.on_reroll
         hud.on_save = self.on_save
         hud.on_load = self.on_load
+        hud.on_show_memories = self.on_show_memories
         hud.on_show_micro = self.on_show_micro
         hud.on_action_select = self.on_action_select
         hud.on_rc_advisory_execute = self.on_rc_advisory_execute
