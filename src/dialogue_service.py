@@ -1,7 +1,6 @@
 """One local conversation. Save confirmed exchanges and their listener's memories."""
 from dataclasses import dataclass, field
-from functools import wraps
-from threading import RLock, Thread
+from threading import Thread
 from uuid import uuid4
 
 from src.event_bus import event_q, log_q
@@ -10,23 +9,12 @@ from src.dialogue_context import build
 from src.utility.llm_gateway import Result, Turn, game_mode, _run_live
 from src.operation_reader import get_active_operation
 from src.rc_memory import project_dialogue_to_rc_memory
+from src.world_access import serialized, world_lock, world_minutes
 from src.utility.config_loader import get_rc_max_advance_minutes
 
 
 START_ACTION = "start_dialogue"
 BACKGROUND_ACTIONS = frozenset({"wait", "observe"})
-
-# The HUD thread can load a world while the simulation thread confirms a turn.
-# Serialize these short state transitions with the existing command lifecycles.
-world_lock = RLock()
-
-
-def serialized(function):
-    @wraps(function)
-    def run(*args, **kwargs):
-        with world_lock:
-            return function(*args, **kwargs)
-    return run
 
 
 @dataclass(frozen=True)
@@ -52,16 +40,6 @@ class DialogueCompletion:
 
 def active(state):
     return state.get("dialogue_session")
-
-
-def _time(world):
-    # Match the two clock formats accepted by ActionPipeline.
-    if world.get("t_min") is not None:
-        return world["t_min"]
-    clock = world.get("clock")
-    if isinstance(clock, dict) and all(k in clock for k in ("day", "hour", "minute")):
-        return (clock["day"] - 1) * 1440 + clock["hour"] * 60 + clock["minute"]
-    return world.get("clock_min", 0)
 
 
 def contact_operation(state, actor_id, witness_id):
@@ -122,7 +100,7 @@ def try_start(state, actor, actor_id, args, source, minutes):
     session = {
         "session_id": uuid4().hex, "actor_id": actor_id, "witness_id": witness_id,
         "operation_id": operation_id, "location": profile["location"],
-        "started_at": _time(world), "status": "open", "utterances": [],
+        "started_at": world_minutes(world), "status": "open", "utterances": [],
     }
     world.setdefault("dialogue_history", []).append(session)
     state["dialogue_session"] = session
@@ -135,7 +113,7 @@ def try_start(state, actor, actor_id, args, source, minutes):
 
 def _close(session, world, reason):
     session.update(status="ended" if reason == "player" else "interrupted",
-                   ended_at=_time(world), end_reason=reason)
+                   ended_at=world_minutes(world), end_reason=reason)
 
 
 @serialized
@@ -269,7 +247,7 @@ def complete(state, event):
 def _commit(state, session, text, reply):
     actor, witness = session["actor_id"], session["witness_id"]
     order = len(session["utterances"]) + 1
-    at = _time(state["director_world"])
+    at = world_minutes(state["director_world"])
     question = _utterance(session, actor, witness, text, order, at)
     answer = _utterance(session, witness, actor, reply["text"], order + 1, at)
     answer["reply_origin"] = reply.get("reply_origin", "stub")

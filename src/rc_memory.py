@@ -373,6 +373,11 @@ def get_actor_memory_sources(world: dict | None, actor_id: str) -> list:
     return deepcopy(list(_actor_records(world, actor_id)))
 
 
+def get_actor_memory_ids(world: dict, actor_id: str) -> list[str]:
+    """Validate references without copying private speech into the belief reader."""
+    return [memory["memory_id"] for memory, _ in _actor_records(world, actor_id)]
+
+
 def get_recent_actor_memories(
     world: dict | None,
     actor_id: str,

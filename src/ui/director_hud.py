@@ -6,6 +6,7 @@ import threading
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import ttk
+from tkinter.scrolledtext import ScrolledText
 from typing import Callable, Optional
 
 from src.utility.config_loader import (
@@ -208,6 +209,41 @@ def _format_rc_advisory(
     return "\n".join(lines)
 
 
+def _judgment(row: dict) -> str:
+    if row["value"] is None:
+        return "判断保留"
+    label = "肯定" if row["value"] else "否定"
+    confidence = row["confidence"]
+    score = f"{confidence:.2f}" if round(confidence, 2) == confidence else str(confidence)
+    return f"{label} / 確信度 {score}"
+
+
+def format_current_beliefs(histories: dict) -> str:
+    lines = []
+    for belief in histories.values():
+        row = belief["revisions"][-1]
+        if row["status"] == "active":
+            lines.append(f"・{row['proposition']}\n  {_judgment(row)}")
+    return "\n".join(lines) or "有効な認識なし"
+
+
+def format_belief_history(histories: dict) -> str:
+    lines = []
+    for bid, belief in histories.items():
+        lines.extend([f"Belief  {bid}", f"最新版  {belief['current_revision_id']}"])
+        for row in belief["revisions"]:
+            state = "有効" if row["status"] == "active" else "撤回"
+            lines.extend([
+                f"\n#{row['sequence']}  {row['revision_id']}  世界時刻 {row['at']} 分",
+                f"{row['proposition']}\n{state} / {_judgment(row)}",
+                f"理由　{row['reason']}",
+                "根拠Memory　" + ("、".join(row["source_memory_ids"]) or "なし"),
+                "参照Revision　" + ("、".join(row["source_revision_ids"]) or "なし"),
+            ])
+        lines.append("")
+    return "\n".join(lines) or "認識の履歴なし"
+
+
 class DirectorHUD:
     """Small top-level window that exposes quick director controls."""
 
@@ -240,6 +276,9 @@ class DirectorHUD:
         self.on_save: Optional[Callable[[], None]] = None
         self.on_load: Optional[Callable[[], None]] = None
         self.on_show_memories: Optional[Callable[[], None]] = None
+        self.read_beliefs: Optional[Callable[[], tuple[str | None, dict]]] = None
+        self._belief_snapshot = (None, {})
+        self._belief_window = None
         self.on_show_micro: Optional[Callable[[], None]] = None
         self.on_action_select: Optional[Callable[[object], None]] = None
         self.on_rc_advisory_execute: Optional[Callable[[], None]] = None
@@ -653,6 +692,23 @@ class DirectorHUD:
             font=normal_font,
         ).pack(side="left")
 
+        beliefs = section_frame()
+        heading = tk.Frame(beliefs, bg=frame["bg"])
+        heading.pack(fill="x", padx=6, pady=(3, 0))
+        self.belief_heading = tk.Label(
+            heading, text="現在の認識", fg=INTELLIGENCE_COLORS["active"],
+            bg=frame["bg"], font=bold_font,
+        )
+        self.belief_heading.pack(side="left")
+        self.belief_button = ttk.Button(heading, text="認識の履歴", command=self._open_beliefs)
+        self.belief_button.pack(side="right")
+        self.belief_text = ScrolledText(
+            beliefs, height=1, width=1, wrap="char", font=normal_font, relief="flat",
+            bg=frame["bg"], fg="white", padx=6, pady=3, takefocus=False,
+        )
+        self.belief_text.pack(fill="x")
+        self._write_beliefs(self.belief_text, format_current_beliefs({}))
+
         rc_section = section_frame()
         self.rc_advisory_toggle_button = tk.Button(
             rc_section,
@@ -774,6 +830,41 @@ class DirectorHUD:
             font=normal_font,
         )
         self.advisory_label.pack(fill="x", padx=6, pady=(0, 6))
+
+    @staticmethod
+    def _write_beliefs(widget, text):
+        widget.configure(state="normal")
+        widget.delete("1.0", tk.END)
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+        widget.yview_moveto(0)
+
+    def _refresh_beliefs(self, *, force=False):
+        if not self.show_intelligence_panel or not self.read_beliefs:
+            return
+        snapshot = self.read_beliefs()
+        if not force and snapshot == self._belief_snapshot:
+            return
+        self._belief_snapshot = snapshot
+        actor, histories = snapshot
+        self.belief_heading.configure(text=f"現在の認識　{actor or '—'}")
+        text = format_current_beliefs(histories)
+        self.belief_text.configure(height=4 if histories else 1)
+        self._write_beliefs(self.belief_text, text)
+        if self._belief_window and self._belief_window.winfo_exists():
+            self._belief_window.title(f"認識の履歴　{actor or '—'}")
+            self._write_beliefs(self.belief_details, format_belief_history(histories))
+
+    def _open_beliefs(self):
+        if not self._belief_window or not self._belief_window.winfo_exists():
+            self._belief_window = tk.Toplevel(self.root)
+            self._belief_window.transient(self.root)
+            self.belief_details = ScrolledText(
+                self._belief_window, width=78, height=22, wrap="char", padx=12, pady=10,
+            )
+            self.belief_details.pack(fill="both", expand=True)
+        self._refresh_beliefs(force=True)
+        self._belief_window.lift()
 
     def _bind_keys(self) -> None:
         root = self.root
@@ -1077,6 +1168,8 @@ class DirectorHUD:
     def _process_frame(self) -> bool:
         self._drain_pending_calls()
         try:
+            # Also runs while player_loop waits for input, independently of Action caches.
+            self._refresh_beliefs()
             self.root.update_idletasks()
             self.root.update()
         except tk.TclError:

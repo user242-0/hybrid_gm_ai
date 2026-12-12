@@ -29,7 +29,7 @@ def build_rc_context_bundle(actor_id: str, game_state: dict, director) -> dict:
     actor_mode = _actor_mode(actor_id, world, director)
     active_operation = _active_operation_summary(get_active_operation(world, actor_id))
 
-    return _to_safe_value(
+    bundle = _to_safe_value(
         {
             "actor_id": actor_id,
             "actor_profile": _actor_profile(actor_id, state),
@@ -46,10 +46,12 @@ def build_rc_context_bundle(actor_id: str, game_state: dict, director) -> dict:
                 actor_mode,
             ),
             "recent_memory": get_recent_actor_memories(world, actor_id),
-            "beliefs": get_actor_beliefs(world, actor_id),
             "notes": [],
         }
     )
+    # Already validated and detached. Preserve fractional confidence and nulls.
+    bundle["beliefs"] = get_actor_beliefs(world, actor_id)
+    return bundle
 
 
 def _resolve_director_world(game_state: dict[str, Any]) -> dict[str, Any]:

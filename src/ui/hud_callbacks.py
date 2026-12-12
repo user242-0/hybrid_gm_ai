@@ -16,7 +16,7 @@ from src.actor_view_state import (
 )
 from src.perceived_world import build_perceived_world, format_perceived_world_summary
 from src.rc_ai import RC_ADVISORY_SCHEMA_VERSION, generate_rc_advisory
-from src.rc_belief import project_pending_rc_beliefs
+from src.rc_belief import get_subjective_history, project_pending_rc_beliefs
 from src.rc_context import build_rc_context_bundle
 from src.rc_memory import get_actor_memory_sources, project_pending_rc_memories
 from src.utility.config_loader import is_hud_debug_enabled, is_hud_demo_enabled
@@ -816,6 +816,12 @@ class HUDCallbacks:
             return
         self.ai_step_once()
 
+    def read_beliefs(self) -> tuple[str | None, dict]:
+        """One consistent snapshot, including during dialogue and world replacement."""
+        with dialogue_service.world_lock:
+            actor = getattr(self.ctx.game_state.get("active_char"), "name", None)
+            return actor, get_subjective_history(self.ctx.director_world, actor)
+
     def on_show_memories(self) -> None:
         """Director inspection only. Leave speech and provider IDs out of console logs."""
         with dialogue_service.world_lock:
@@ -1172,6 +1178,7 @@ class HUDCallbacks:
         hud.on_save = self.on_save
         hud.on_load = self.on_load
         hud.on_show_memories = self.on_show_memories
+        hud.read_beliefs = self.read_beliefs
         hud.on_show_micro = self.on_show_micro
         hud.on_action_select = self.on_action_select
         hud.on_rc_advisory_execute = self.on_rc_advisory_execute
