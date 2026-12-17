@@ -75,7 +75,7 @@ def _valid_line(row, sid, order, speaker, listener):
     )
 
 
-def _dialogue_sources(world, *, diagnose=False):
+def _dialogue_pairs(world, *, diagnose=False):
     """Index unambiguous, complete pairs in this world only. Never consult active_char."""
     history = world.get("dialogue_history", [])
     if not isinstance(history, list):
@@ -118,7 +118,7 @@ def _dialogue_sources(world, *, diagnose=False):
                     or ids[question["utterance_id"]] != 1 or ids[answer["utterance_id"]] != 1):
                 skipped += 1
                 continue
-            sources[answer["utterance_id"]] = answer
+            sources[answer["utterance_id"]] = (question, answer)
     if diagnose and skipped:
         _log.warning("Skipped %d unsupported, ambiguous or incomplete dialogue records", skipped)
     return sources
@@ -142,10 +142,12 @@ def _heard_memory(answer):
     }
 
 
-def _matches_source(memory, sources):
+def _verified_pair(memory, pairs):
     uid = memory.get("source_utterance_id")
-    return (_valid_required_string(uid) and uid in sources
-            and type(memory.get("at")) is int and memory == _heard_memory(sources[uid]))
+    pair = pairs.get(uid) if _valid_required_string(uid) else None
+    if pair and type(memory.get("at")) is int and memory == _heard_memory(pair[1]):
+        return pair
+    return None
 
 
 def _expected_transition_event_id(event: dict) -> str:
@@ -269,11 +271,11 @@ def _store_heard(world, answers, *, only_new=False):
 
 def project_dialogue_to_rc_memory(world: dict, utterance_id: str) -> dict | None:
     """Only a committed reply can create a heard experience."""
-    answer = _dialogue_sources(world).get(utterance_id)
-    if answer is None:
+    pair = _dialogue_pairs(world).get(utterance_id)
+    if pair is None:
         _log.warning("Dialogue reply could not be verified; no memory recorded")
         return None
-    stored = _store_heard(world, [answer])
+    stored = _store_heard(world, [pair[1]])
     return stored[0] if stored else None
 
 
@@ -282,10 +284,10 @@ def record_actor_memory(world: dict | None, memory: dict | None) -> dict | None:
     if not isinstance(world, dict) or not isinstance(memory, dict):
         return None
     if memory.get("kind") == DIALOGUE_HEARD:
-        sources = _dialogue_sources(world)
-        if not _matches_source(memory, sources):
+        pair = _verified_pair(memory, _dialogue_pairs(world))
+        if pair is None:
             return None
-        stored = _store_heard(world, [sources[memory["source_utterance_id"]]])
+        stored = _store_heard(world, [pair[1]])
         return stored[0] if stored else None
     if not _is_operation_memory(memory):
         return None
@@ -343,8 +345,8 @@ def project_pending_rc_memories(world: dict | None) -> list[dict]:
         except Exception:
             # A malformed or unexpectedly hostile event must not block later ones.
             continue
-    answers = _dialogue_sources(world, diagnose=True)
-    added.extend(_store_heard(world, list(answers.values()), only_new=True))
+    pairs = _dialogue_pairs(world, diagnose=True)
+    added.extend(_store_heard(world, [answer for _, answer in pairs.values()], only_new=True))
     return added
 
 
@@ -355,27 +357,46 @@ def _actor_records(world, actor_id):
     bucket = actors.get(actor_id) if isinstance(actors, dict) else None
     if not isinstance(bucket, list):
         return
-    sources = None
+    pairs = None
     for memory in bucket:
         if not isinstance(memory, dict) or memory.get("actor_id") != actor_id:
             continue
         if _is_operation_memory(memory):
-            yield memory, None
+            yield memory, None, None
         elif memory.get("kind") == DIALOGUE_HEARD and actor_id == _DETECTIVE_ID:
-            if sources is None:
-                sources = _dialogue_sources(world)
-            if _matches_source(memory, sources):
-                yield memory, sources[memory["source_utterance_id"]]
+            if pairs is None:
+                pairs = _dialogue_pairs(world)
+            pair = _verified_pair(memory, pairs)
+            if pair is not None:
+                question, answer = pair
+                yield memory, question, answer
+
+
+def get_actor_experiences(world: dict, actor_id: str) -> dict[str, dict]:
+    """Only witnessed content. The question shares the reply's verified Memory ID."""
+    experiences = {}
+    for memory, question, answer in _actor_records(world, actor_id):
+        mid = memory["memory_id"]
+        if mid in experiences:
+            raise ValueError("Ambiguous actor memory")
+        if answer is None:
+            experiences[mid] = {"kind": RC_MEMORY_KIND, "summary": memory["summary"]}
+        else:
+            experiences[mid] = {
+                "kind": DIALOGUE_HEARD, "at": answer["at"], "speaker": answer["speaker_id"],
+                "said": question["text"], "heard": answer["text"],
+            }
+    return experiences
 
 
 def get_actor_memory_sources(world: dict | None, actor_id: str) -> list:
     """All valid (memory, original reply or None for Operation) pairs, detached."""
-    return deepcopy(list(_actor_records(world, actor_id)))
+    return deepcopy([(m, reply) for m, _, reply in _actor_records(world, actor_id)])
 
 
 def get_actor_memory_ids(world: dict, actor_id: str) -> list[str]:
     """Validate references without copying private speech into the belief reader."""
-    return [memory["memory_id"] for memory, _ in _actor_records(world, actor_id)]
+    return [memory["memory_id"] for memory, _, _ in _actor_records(world, actor_id)]
 
 
 def get_recent_actor_memories(
@@ -388,5 +409,5 @@ def get_recent_actor_memories(
 
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         return []
-    valid = [memory for memory, _ in _actor_records(world, actor_id)]
+    valid = [memory for memory, _, _ in _actor_records(world, actor_id)]
     return deepcopy(valid[-limit:])
