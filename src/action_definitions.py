@@ -24,6 +24,7 @@ from src.actions import (
 from src.control_manager import switch_character_action
 from src.emotion_manager import set_emotion_color_action
 from src.action_model import ActionSpec
+from src.rc_thinking import THINK_MINUTES
 
 
 # --- UI表示用アクション定義 ---
@@ -233,6 +234,18 @@ actions = {
         "id_aliases": [],
     },
     # --- 非LLM緑アクション（フォールバック用） ---
+    "think": {
+        "label": "考える",
+        "description": "これまでの経験と認識を振り返る。",
+        "function": None,
+        "args_template": [],
+        "requirements": None,
+        "available_to": ["player", "npc"],
+        "ui_visible": False,  # Explicit offline command only. Never sampled by rc_tick.
+        "time_min": THINK_MINUTES,
+        "heart": {"axis": "green", "value": 50},
+        "id_aliases": [],
+    },
     "wait": {
         "label": "待機する",
         "description": "周囲の様子を見ながら待つ。",

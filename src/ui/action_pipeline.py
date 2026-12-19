@@ -13,6 +13,8 @@ from src.operation_runtime import (
     apply_action_outcome,
 )
 from src.rc_belief import project_memory_to_rc_belief
+from src.rc_thinking import THINK_MINUTES, think
+from src.world_access import world_minutes
 from src.rc_memory import project_transition_to_rc_memory
 from src.location_graph import MOVE_ACTION_ID, move_to_location
 from src.requirements_checker import RequirementsChecker
@@ -81,6 +83,7 @@ class ActionPipeline:
     hud_set_clock: Callable[[str], None] | None = None
     hud_set_microgoal: Callable[[str | None], None] | None = None
     advance_time: Callable[[int], None] | None = None
+    think_mock: Callable[[dict], dict] | None = None
 
     def _resolve_world(self) -> dict | None:
         director_world = self.game_state.get("director_world")
@@ -352,6 +355,76 @@ class ActionPipeline:
             # エラーが発生してもアクション実行は続行
             print(f"[ActionPipeline] scene_graph emit failed: {e}")
 
+    def _thought_window(self, world, actor, source, minutes):
+        """One other RC can act within this window in the two-RC scenario."""
+        import time
+        from src.choice_definitions import get_available_choices
+        from src.rc_ai import select_action
+
+        state = self.game_state
+        start = world_minutes(world)
+        pending = state.get("_rc_minutes_advanced_while_pending", 0)
+        background = None
+        for other in state["party"].values():
+            if other is actor or not getattr(other, "is_npc", False):
+                continue
+            choices = [c for c in get_available_choices(other, state)
+                       if c.action_key in dialogue_service.BACKGROUND_ACTIONS
+                       and 0 < get_action_spec(c.action_key).time_min <= minutes]
+            choice = select_action(other, state, choices)
+            if choice is None or choice not in choices:
+                continue
+            # These two time-only actions have no Operation transitions.
+            action = self.execute_action(choice.action_key, other, other.name, source="RC_AI")
+            if action.outcome.executed:
+                self.finalize_post_action(action)
+                background = choice.action_key
+                state["_rc_last_action_time"] = time.time()
+                break
+
+        elapsed = world_minutes(world) - start
+        if elapsed < minutes:
+            self._advance_time(world, minutes - elapsed)
+        if "clock_min" in world and world.get("t_min") is not None:
+            world["clock_min"] = world_minutes(world)
+        if source == "RC_AI" and state.get("input_pending"):
+            state["_rc_minutes_advanced_while_pending"] = pending + minutes
+        elif source != "RC_AI":
+            state["_rc_minutes_advanced_while_pending"] = 0
+        state["hud_cache_rev"] = state.get("hud_cache_rev", 0) + 1
+        return background
+
+    def _execute_thought(self, world, actor, actor_id, args, override, source):
+        state = self.game_state
+
+        def current():
+            return (world is self._resolve_world() and actor is not None
+                    and actor is state.get("party", {}).get(actor_id)
+                    and actor_id == getattr(actor, "name", None)
+                    and getattr(actor, "is_rc", False)
+                    and (source == "RC_AI" or actor is state.get("active_char"))
+                    and not dialogue_service.active(state))
+
+        reason = "thought_unavailable"
+        value = None
+        if (self.think_mock is not None and world is not None and current()
+                and not args and override is None and source in {"GUI", "HUD", "CLI", "UI", "RC_AI"}):
+            background = None
+
+            def advance(minutes):
+                nonlocal background
+                background = self._thought_window(world, actor, source, minutes)
+
+            result = think(world, actor_id, mock=self.think_mock, advance=advance, is_current=current)
+            reason = result.reason
+            if reason is None:
+                value = {"changes": result.changes, "maintained": result.maintained,
+                         "minutes": THINK_MINUTES, "background": background}
+        # The time window has its own finalizer. Never advance again in post-action.
+        return ActionExecutionResult(outcome=ActionOutcome(
+            action_id="think", actor_id=actor_id, source=source, executed=reason is None,
+            effects_committed=reason is None, reason=reason, value=value))
+
     def execute_action(
         self,
         action_id: str,
@@ -417,6 +490,9 @@ class ActionPipeline:
             return ActionExecutionResult(outcome=ActionOutcome(
                 action_id=action_id, actor_id=resolved_actor_id, source=source,
                 executed=False, effects_committed=False, reason=reason))
+        if action_id == "think":
+            return self._execute_thought(world, actor_obj, resolved_actor_id, arg_list,
+                                         time_min_override, source)
         result: Any | None = None
         clock_before = None
         emotion_before = None

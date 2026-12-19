@@ -93,6 +93,9 @@ class GameCommandService:
         beliefs: list[dict[str, Any]] = []
         failures: list[StageFailure] = []
 
+        if outcome.action_id == "think":
+            beliefs.extend(deepcopy(outcome.value["changes"]))
+
         operation_input = execution_result.operation_input
         if operation_input is not None:
             committed = self.operation_runtime(
