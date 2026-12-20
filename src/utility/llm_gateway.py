@@ -208,7 +208,8 @@ def _live_settings(ledger, turn):
     mode, minute = _master()
     require(mode == "dialogue_only", "master_disabled")
     config = live_config(ROOT, ledger.clock().astimezone(JST).date())
-    require(turn.speaker == "witness_a" and turn.actor == turn.listener == "刑事"
+    require(turn.purpose == "dialogue" and turn.action == "start_dialogue"
+            and turn.speaker == "witness_a" and turn.actor == turn.listener == "刑事"
             and turn.session_id == turn.scope and turn.scope
             and permitted(config, turn.controller, turn.purpose, turn.actor, turn.action), "permission_denied")
     return config, minute
@@ -241,6 +242,71 @@ def _run_live(state, turn):
     except SafetyError as exc:
         if str(exc) in ("trial_exhausted", "not_authorized"):
             return Result("off", str(exc))
+        return Result("stop", str(exc))
+    except Exception:
+        return Result("stop", "live_configuration_or_ledger")
+
+
+def reflection_offer():
+    """Local inspection only. The user must still confirm the exact quote per click."""
+    from .llm_policy import strict_read
+    require(not _forced(), "forced_stub")
+    require(get_cfg()["llm"]["mode"] == "reflection_only" and _master()[0] == "reflection_only",
+            "master_disabled")
+    offer = strict_read(ROOT / "llm_reflection.yml")
+    book = Ledger(production_directory())
+    config, _ = _reflection_settings(book, offer)
+    state = book.status(config)
+    require(not state["stop"], state["stop"])
+    require(state["trial"]["stage"] == "normal", "normal_required")
+    amount = cost(quote(config, "memory_belief"))
+    require(amount <= state["available"], "balance_limit")
+    return offer, amount
+
+
+def _reflection_settings(ledger, confirmed):
+    require(not _forced() and get_cfg()["llm"]["mode"] == "reflection_only", "master_disabled")
+    mode, minute = _master()
+    require(mode == "reflection_only", "master_disabled")
+    config = live_config(ROOT, ledger.clock().astimezone(JST).date(),
+                         purpose="memory_belief", confirmed=confirmed)
+    require(permitted(config, "Player", "memory_belief", "刑事", "think"), "permission_denied")
+    require(config["measure_input"] is True, "no_verified_input_bound")
+    return config, minute
+
+
+def run_reflection(session, turn, confirmed):
+    """One explicitly approved observation. No dialogue grant, automatic trigger or retry."""
+    from src.rc_reflection import ReflectionSession
+    try:
+        require(type(session) is ReflectionSession and type(turn) is Turn
+                and (turn.controller, turn.purpose, turn.actor, turn.action) ==
+                    ("Player", "memory_belief", "刑事", "think")
+                and turn.actor == turn.listener == turn.speaker
+                and turn.scope == turn.session_id == session.scope, "untrusted_request")
+        session.claim(turn)
+        ledger = Ledger(production_directory())
+        config, minute = _reflection_settings(ledger, confirmed)
+        q = quote(config, turn.purpose)
+
+        def current():
+            require(session.valid(turn), "stale_thought")
+            require(_reflection_settings(ledger, confirmed) == (config, minute), "settings_changed")
+
+        def before_http(measured):
+            current()
+            ledger.before_http(turn.request_id, q, config, minute, measured)
+            current()
+
+        adapter = live_adapter(config, before_http)
+        with file_lock(ledger.flight_lock):
+            current()
+            receipt = ledger.reserve(turn.request_id, q, config, minute, live=True,
+                                     max_http=adapter.max_http, purpose=turn.purpose)
+            return _deliver(ledger, adapter, turn, receipt, q, config["request"])
+    except LimitReached as exc:
+        return Result("limit", str(exc))
+    except SafetyError as exc:
         return Result("stop", str(exc))
     except Exception:
         return Result("stop", "live_configuration_or_ledger")

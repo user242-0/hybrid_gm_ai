@@ -113,7 +113,7 @@ def read_config(path=CONFIG):
                 for value in values:
                     identifier(value)
                     # Known subjects/actions of the 2a protocol.
-                    allowed = {"刑事", "愉快犯"} if key.endswith("actors") else {"start_dialogue"}
+                    allowed = {"刑事", "愉快犯"} if key.endswith("actors") else {"start_dialogue", "think"}
                     require(value in allowed, "unknown_filter_id")
                 require(len(set(values)) == len(values))
     fields(c["models"], ("dialogue", "memory_belief"))
@@ -133,7 +133,9 @@ def read_config(path=CONFIG):
 
 
 def permitted(config, controller, purpose, actor, action):
-    if (controller, purpose, actor, action) != ("Player", "dialogue", "刑事", "start_dialogue"):
+    if (controller, purpose, actor, action) not in (
+            ("Player", "dialogue", "刑事", "start_dialogue"),
+            ("Player", "memory_belief", "刑事", "think")):
         return False
     rule = config["matrix"][controller].get(purpose, {})
     if not rule.get("enabled"):
@@ -146,14 +148,17 @@ def permitted(config, controller, purpose, actor, action):
     return True
 
 
-def live_config(directory, today):
+def live_config(directory, today, *, purpose="dialogue", confirmed=None):
     """Shared limits/matrix, separate dated live quote. Never inherit the offline tariff."""
     c = read_config(directory / CONFIG.name)
-    live = strict_read(directory / "llm_live.yml")
+    require(purpose in ("dialogue", "memory_belief"))
+    thinking = purpose == "memory_belief"
+    live = strict_read(directory / ("llm_reflection.yml" if thinking else "llm_live.yml"))
     fields(live, ("provider", "measure_input", "confirmed_version", "checked_on", "source",
                   "model", "pricing", "request"))
-    require(live["provider"] == "openai" and live["model"] == "gpt-6.2-sol"
-            and c["models"]["dialogue"] == live["model"], "unsupported_provider_or_model")
+    require(live["provider"] == "openai" and live["model"] == (
+            "gpt-6.1-terra" if thinking else "gpt-6.2-sol")
+            and c["models"][purpose] == live["model"], "unsupported_provider_or_model")
     require(type(live["measure_input"]) is bool)
     require(live["source"] == "https://developers.openai.com/api/docs/pricing")
     pricing = live["pricing"]
@@ -161,8 +166,12 @@ def live_config(directory, today):
     checked = date.fromisoformat(live["checked_on"])
     expires = date.fromisoformat(pricing["valid_until"])
     require(checked <= today <= expires and (expires-checked).days <= 7, "expired_price")
-    require(pricing["version"] == "live-" + checked.isoformat()
-            and live["confirmed_version"] == pricing["version"], "verify_live_prices_and_conversion")
+    require(pricing["version"] == "live-" + checked.isoformat(), "verify_live_prices_and_conversion")
+    if thinking:
+        # Each click confirms the entire displayed tariff. No persistent approval.
+        require(live["confirmed_version"] is None and confirmed == live, "review_thought_quote")
+    else:
+        require(live["confirmed_version"] == pricing["version"], "verify_live_prices_and_conversion")
     fields(pricing["rates"], (live["model"],))
     request = live["request"]
     fields(request, ("max_input", "max_output", "timeout_seconds", "reasoning"))
@@ -170,7 +179,7 @@ def live_config(directory, today):
             and integer(request["timeout_seconds"], 1) <= 120 and request["reasoning"] == "low")
     require(c["unknown_cost_policy"] == "block", "live_requires_block")
     c.update(pricing=pricing, request=request, provider=live["provider"], measure_input=live["measure_input"])
-    quote(c, "dialogue")
+    quote(c, purpose)
     return c
 
 

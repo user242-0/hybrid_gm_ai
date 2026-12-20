@@ -1,0 +1,18 @@
+{
+  "provider": "openai",
+  "measure_input": true,
+  "confirmed_version": null,
+  "checked_on": "2026-12-20",
+  "source": "https://developers.openai.com/api/docs/pricing",
+  "model": "gpt-6.1-terra",
+  "pricing": {
+    "version": "live-2026-12-20",
+    "valid_until": "2026-12-27",
+    "tier": "default",
+    "yen_per_usd": "170",
+    "cost_factor": "1.10",
+    "margin": "1.10",
+    "rates": {"gpt-6.1-terra": {"input": "1", "cached": "0.05", "written": "1.25", "output": "5"}}
+  },
+  "request": {"max_input": 4000, "max_output": 1024, "timeout_seconds": 45, "reasoning": "low"}
+}

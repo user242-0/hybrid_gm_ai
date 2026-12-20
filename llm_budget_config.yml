@@ -10,6 +10,11 @@
   "unknown_cost_policy": "block",
   "matrix": {
     "Player": {
+      "memory_belief": {
+        "enabled": false,
+        "include_actors": ["刑事"],
+        "include_actions": ["think"]
+      },
       "dialogue": {
         "enabled": false,
         "include_actors": [

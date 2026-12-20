@@ -178,8 +178,11 @@ def validate(data):
                 require(len(times) < 2 and r["state"] != "settled")
         identifier(r["launch"])
         require(timestamp(r["at"]) <= last and buckets(r["at"]) == (r["day"], r["month"]))
-        require((r["controller"], r["purpose"], r["actor"], r["action"])
-                == ("Player", "dialogue", "刑事", "start_dialogue"))
+        subject = (r["controller"], r["purpose"], r["actor"], r["action"])
+        require(subject == ("Player", "dialogue", "刑事", "start_dialogue")
+                or (subject == ("Player", "memory_belief", "刑事", "think")
+                    and "grant" in r and grants[index]["stage"] == "normal"
+                    and r["quote"]["model"] == "gpt-6.1-terra"))
         validate_quote(r["quote"])
         require(integer(r["reserved"], 1) == cost(r["quote"]))
         require(r["state"] in ("reserved", "unknown", "settled", "resolved", "cancelled"))
@@ -350,10 +353,13 @@ class Ledger:
             data.setdefault("grants", []).append(dict(stage=stage, count=count, at=now))
             self._write(data)
 
-    def reserve(self, request_id, q, config, per_minute, *, live=False, max_http=2):
+    def reserve(self, request_id, q, config, per_minute, *, live=False, max_http=2, purpose="dialogue"):
         identifier(request_id)
         validate_quote(q)
         amount = cost(q)
+        require(purpose in ("dialogue", "memory_belief"))
+        if purpose == "memory_belief":
+            require(live and q["model"] == "gpt-6.1-terra", "invalid_thought_quote")
         with file_lock(self.lock):
             data = self._read()
             now = self._advance(data)
@@ -365,6 +371,8 @@ class Ledger:
             require(not any(r["state"] == "reserved" for r in rows.values()), "in_flight_or_interrupted")
             if config["unknown_cost_policy"] == "block":
                 require(not any(r["state"] == "unknown" for r in rows.values()), "unknown_cost")
+            if purpose == "memory_belief":
+                require(trial(data)["stage"] == "normal", "normal_required")
             if live:
                 require(trial(data)["remaining"] != 0, "trial_exhausted" if data.get("grants") else "not_authorized")
                 require(integer(max_http, 1) <= 2)
@@ -380,7 +388,8 @@ class Ledger:
                 if sum(used[key].values()) + amount > limits[key] * UNIT:
                     raise LimitReached(key + "_limit")
             rows[request_id] = dict(launch=self.launch, at=now, day=day, month=month,
-                                    controller="Player", purpose="dialogue", actor="刑事", action="start_dialogue",
+                                    controller="Player", purpose=purpose, actor="刑事",
+                                    action="think" if purpose == "memory_belief" else "start_dialogue",
                                     quote=q, reserved=amount, state="reserved", amount=None, result=None,
                                     completed=None, resolution=None)
             if live:
